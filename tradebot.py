@@ -1,7 +1,12 @@
-# tradebot.py - VERSÃO 24H RENDER
+# tradebot.py - VERSAO 24H RENDER WEB SERVICE (GRATIS)
 import asyncio
 import ccxt.async_support as ccxt
 import os
+import threading
+from flask import Flask
+
+# Flask pra manter o Render acordado
+app = Flask(__name__)
 
 EXCHANGES_CONFIG = {
     "binanceus": {"apiKey": os.getenv("BINANCEUS_KEY", ""), "secret": os.getenv("BINANCEUS_SECRET", "")},
@@ -19,6 +24,21 @@ SYMBOLS = {
 
 LUCRO = 0.0
 OPERACOES = 0
+ULTIMO_PRECO = 0.0
+
+@app.route('/')
+def home():
+    return f"""
+    <h1>Bot Rodando 24h ✅</h1>
+    <p><b>BTC:</b> ${ULTIMO_PRECO:.2f}</p>
+    <p><b>Lucro:</b> ${LUCRO:.2f}</p>
+    <p><b>Operacoes:</b> {OPERACOES}</p>
+    <p>Atualize a pagina para ver o lucro ao vivo</p>
+    """
+
+def run_web():
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host='0.0.0.0', port=port)
 
 class GridStrategy:
     def __init__(self):
@@ -50,6 +70,7 @@ class GridStrategy:
                 return
 
 async def main():
+    global ULTIMO_PRECO
     print("Bot 24h iniciado!", flush=True)
     exchanges = {}
     for name in EXCHANGES_CONFIG:
@@ -71,8 +92,8 @@ async def main():
                 print(f"Erro {name}: {e}", flush=True)
         if prices:
             main_price = prices.get("binanceus", list(prices.values())[0])
+            ULTIMO_PRECO = main_price
             print(f"BTC: {main_price:.2f} | {prices} | Lucro: ${LUCRO:.2f} | Ops: {OPERACOES}", flush=True)
-            # Arbitragem
             if len(prices) >= 2:
                 cheap = min(prices, key=prices.get)
                 exp = max(prices, key=prices.get)
@@ -83,4 +104,5 @@ async def main():
         await asyncio.sleep(10)
 
 if __name__ == "__main__":
+    threading.Thread(target=run_web, daemon=True).start()
     asyncio.run(main())

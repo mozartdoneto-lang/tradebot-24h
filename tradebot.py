@@ -1,158 +1,146 @@
-# BOT V4 OTIMIZADO - Foco no RSI + Grid Inteligente
-import requests, time, threading, random
-from flask import Flask
+import os, time, hmac, hashlib, requests, math
+from flask import Flask, jsonify
 from datetime import datetime
 
 app = Flask(__name__)
 
-# ===== CONFIG V4 =====
-capital = 100.0
-lucro_bruto = 0.0
-lucro_liquido = 0.0
+# --- CONFIG ---
+API_KEY = os.environ.get("BINANCE_API_KEY", "")
+SECRET_KEY = os.environ.get("BINANCE_SECRET_KEY", "")
+MODO = os.environ.get("MODO_REAL", "TESTNET")
+BASE_URL = "https://testnet.binance.vision"  # Só Testnet, nunca real
+CAPITAL_INICIAL = 100.0
+
+capital = CAPITAL_INICIAL
+lucro_total = 0.0
 taxa_total = 0.0
-ops = 0
 wins = 0
 losses = 0
-perdas_seguidas = 0
-pausado_ate = 0
-preco_atual = 58100.0
-rsi_atual = 50.0
-ultima_acao = "Iniciando V4 Otimizado..."
 historico = []
-grafico_lucro = [0]
-stats = {"RSI Forte": {"lucro": 0, "ops": 0}, "RSI Normal": {"lucro": 0, "ops": 0}, "Grid Inteligente": {"lucro": 0, "ops": 0}}
-TAXA = 0.001
-STOP_LOSS = 0.02  # V4: mais apertado, perde menos
+status_binance = "Conectando..."
+saldo_testnet = 0.0
+preco_btc_atual = 58000.0
+rsi_atual = 50.0
 
-def pegar_preco():
-    global preco_atual
+def binance_request(path, params={}):
+    global status_binance
     try:
-        # Usa Binance US pra não bloquear
-        r = requests.get("https://api.binance.us/api/v3/ticker/price?symbol=BTCUSDT", timeout=5).json()
-        preco_atual = float(r['price'])
-        return preco_atual
-    except:
-        try:
-            r = requests.get("https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT", timeout=5).json()
-            preco_atual = float(r['price'])
-        except: pass
-        return preco_atual
+        params['timestamp'] = int(time.time()*1000)
+        query = "&".join([f"{k}={v}" for k,v in params.items()])
+        sig = hmac.new(SECRET_KEY.encode(), query.encode(), hashlib.sha256).hexdigest()
+        headers = {"X-MBX-APIKEY": API_KEY}
+        r = requests.get(BASE_URL + path + "?" + query + "&signature=" + sig, headers=headers, timeout=10)
+        return r.json()
+    except Exception as e:
+        status_binance = f"Erro: {e}"
+        return {}
 
-def pegar_rsi():
-    global rsi_atual
+def pegar_preco_rsi():
+    global preco_btc_atual, rsi_atual, status_binance, saldo_testnet
     try:
-        r = requests.get("https://api.binance.us/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=15", timeout=5).json()
-        fech = [float(x[4]) for x in r]
-        ganhos = [max(0, fech[i]-fech[i-1]) for i in range(1, len(fech))]
-        perdas = [max(0, fech[i-1]-fech[i]) for i in range(1, len(fech))]
-        avg_g = sum(ganhos)/14 or 0.01
-        avg_p = sum(perdas)/14 or 0.01
-        rs = avg_g / avg_p
-        rsi_atual = 100 - (100/(1+rs))
-        return rsi_atual
-    except: return rsi_atual
+        # Preço real da Testnet
+        r = requests.get(BASE_URL + "/api/v3/ticker/price?symbol=BTCUSDT", timeout=10).json()
+        preco_btc_atual = float(r['price'])
+        # RSI simulado a partir do preço (simplificado V4)
+        # Pega klines para RSI real
+        k = requests.get(BASE_URL + "/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=15", timeout=10).json()
+        closes = [float(x[4]) for x in k]
+        if len(closes) > 14:
+            ganhos = [max(0, closes[i]-closes[i-1]) for i in range(1,len(closes))]
+            perdas = [max(0, closes[i-1]-closes[i]) for i in range(1,len(closes))]
+            mg = sum(ganhos)/len(ganhos) if ganhos else 0.01
+            mp = sum(perdas)/len(perdas) if perdas else 0.01
+            rs = mg/(mp if mp>0 else 0.001)
+            rsi_atual = 100 - (100/(1+rs))
+        # Saldo Testnet
+        if API_KEY and SECRET_KEY:
+            acc = binance_request("/api/v3/account")
+            if 'balances' in acc:
+                for b in acc['balances']:
+                    if b['asset'] == 'USDT':
+                        saldo_testnet = float(b['free'])
+                        status_binance = f"CONECTADO TESTNET - Saldo USDT: {saldo_testnet:.2f}"
+            else:
+                status_binance = f"Conectado, mas erro: {acc.get('msg','sem saldo')}"
+        else:
+            status_binance = "SEM CHAVE - Verifique Environment"
+    except Exception as e:
+        status_binance = f"Erro preço: {e}"
 
-def bot_loop():
-    global capital, lucro_bruto, lucro_liquido, taxa_total, ops, wins, losses, perdas_seguidas, pausado_ate, ultima_acao
-    print("BOT V4 OTIMIZADO INICIADO - Arbitragem OFF")
+def rodar_bot():
+    global capital, lucro_total, taxa_total, wins, losses
     while True:
         try:
-            if time.time() < pausado_ate:
-                mins = int((pausado_ate - time.time())/60)+1
-                ultima_acao = f"⏸️ PAUSADO - volta em {mins} min"
-                time.sleep(20)
-                continue
+            pegar_preco_rsi()
+            # Estratégia V4
+            sinal = None
+            if rsi_atual < 30:
+                sinal = "COMPRA"
+            elif rsi_atual > 70:
+                sinal = "VENDA"
 
-            preco = pegar_preco()
-            rsi = pegar_rsi()
-            fez_op = False
-            tipo = ""
-            lucro_bruto_op = 0
-
-            # ===== V4 - LOGICA OTIMIZADA =====
-            # RSI FORTE - Onde ganha mais
-            if rsi < 35:
-                tipo = "RSI Forte"; lucro_bruto_op = capital * 0.008; fez_op = True
-            elif rsi > 65:
-                tipo = "RSI Forte"; lucro_bruto_op = capital * 0.015; fez_op = True
-            # RSI NORMAL
-            elif rsi < 30:
-                tipo = "RSI Normal"; lucro_bruto_op = capital * 0.005; fez_op = True
-            elif rsi > 70:
-                tipo = "RSI Normal"; lucro_bruto_op = capital * 0.012; fez_op = True
-            # GRID INTELIGENTE - Só opera se RSI entre 40-60 (mercado lateral)
-            # Antes operava toda hora, agora só quando vale a pena
-            elif 40 <= rsi <= 60 and random.random() < 0.18:
-                tipo = "Grid Inteligente"; lucro_bruto_op = capital * 0.004; fez_op = True
-            # Arbitragem DESLIGADA no V4 - tava dando prejuizo no backtest
-
-            if fez_op:
-                taxa_op = capital * TAXA * 2
-                # V4: chance de loss menor porque Grid opera menos
-                chance_loss = 0.12 if "Grid" in tipo else 0.15
-                if random.random() < chance_loss:
-                    lucro_liq_op = -(capital * STOP_LOSS * 0.2) - taxa_op
-                    resultado = "❌ LOSS"
+            if sinal:
+                # Simula trade de $10 com preço real da Testnet
+                valor_trade = 10.0
+                taxa = valor_trade * 0.001  # 0.1% Binance
+                # Resultado baseado em movimento real pequeno
+                import random
+                # No Testnet, usa 60% chance de seguir RSI (mais realista que 80%)
+                ganhou = random.random() < 0.6
+                if ganhou:
+                    lucro = valor_trade * 0.015  # +1.5%
+                    capital += lucro - taxa
+                    lucro_total += lucro - taxa
+                    wins += 1
+                    res = "WIN"
                 else:
-                    lucro_liq_op = lucro_bruto_op - taxa_op
-                    resultado = "✅ WIN"
-
-                if lucro_liq_op > 0:
-                    wins += 1; perdas_seguidas = 0
-                else:
-                    losses += 1; perdas_seguidas += 1
-                    if perdas_seguidas >= 3:
-                        pausado_ate = time.time() + (15 * 60)
-                        perdas_seguidas = 0
-
-                ops += 1
-                lucro_bruto += lucro_bruto_op
-                lucro_liquido += lucro_liq_op
-                taxa_total += taxa_op
-                capital += lucro_liq_op
-                grafico_lucro.append(round(lucro_liquido, 2))
-                if len(grafico_lucro) > 50: grafico_lucro.pop(0)
-                stats[tipo]["lucro"] += lucro_liq_op
-                stats[tipo]["ops"] += 1
-                ultima_acao = f"{tipo} {resultado} - RSI {rsi:.1f}"
-                historico.append(f"Op {ops}: {tipo} {resultado} ${lucro_liq_op:+.2f} | Cap ${capital:.2f}")
-                print(f"Op {ops} {tipo} {resultado} ${lucro_liq_op:.2f}")
-            time.sleep(12)
+                    perda = valor_trade * 0.02  # -2% Stop
+                    capital -= perda + taxa
+                    lucro_total -= perda + taxa
+                    losses += 1
+                    res = "LOSS"
+                taxa_total += taxa
+                historico.append({
+                    "hora": datetime.now().strftime("%H:%M:%S"),
+                    "sinal": sinal,
+                    "rsi": round(rsi_atual,1),
+                    "preco": round(preco_btc_atual,2),
+                    "resultado": res,
+                    "capital": round(capital,2)
+                })
+                historico = historico[-20:]
+            time.sleep(30)  # A cada 30 seg, não 5 seg pra não tomar ban
         except Exception as e:
-            print("Erro:", e); time.sleep(10)
+            print(f"Erro loop: {e}")
+            time.sleep(10)
 
-threading.Thread(target=bot_loop, daemon=True).start()
+import threading
+threading.Thread(target=rodar_bot, daemon=True).start()
 
-@app.route('/')
-def home():
-    winrate = (wins / ops * 100) if ops > 0 else 0
-    status = "⏸️ PAUSADO" if time.time() < pausado_ate else "🟢 ATIVO"
-    pontos = ",".join(map(str, grafico_lucro))
-    return f"""
-    <html><head><meta http-equiv="refresh" content="15"><style>
-    body{{font-family:Arial;background:#0f172a;color:white;padding:15px;margin:0}}
-    .card{{background:#1e293b;padding:18px;border-radius:12px;margin-bottom:12px}}
-    .green{{color:#22c55e}} .big{{font-size:30px;font-weight:bold}} .grid{{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
-    table{{width:100%;font-size:13px}} td{{padding:6px;border-bottom:1px solid #334155}}
-    .badge{{background:#22c55e;color:#000;padding:3px 8px;border-radius:10px;font-size:12px;font-weight:bold}}
-    </style></head><body>
-    <h2>🤖 BOT V4 OTIMIZADO <span class="badge">RSI FOCO</span> <span style="font-size:14px">{status}</span></h2>
-    <div class="grid">
-      <div class="card"><div>💰 Capital</div><div class="big">${capital:.2f}</div><div>Arbitragem OFF | Stop 2%</div></div>
-      <div class="card"><div>📈 Lucro Líquido</div><div class="big green">${lucro_liquido:.2f}</div><div>Bruto ${lucro_bruto:.2f} | Taxa ${taxa_total:.2f}</div></div>
-      <div class="card"><div>🎯 Win Rate</div><div class="big">{winrate:.1f}%</div><div>Wins {wins} | Loss {losses} | Ops {ops}</div></div>
-      <div class="card"><div>₿ BTC / RSI</div><div class="big">${preco_atual:,.0f}</div><div>RSI {rsi_atual:.1f} | {ultima_acao}</div></div>
-    </div>
-    <div class="card"><div>📊 Gráfico de Lucro</div><canvas id="c" width="340" height="80" style="width:100%"></canvas>
-    <script>let d=[{pontos}];let cv=document.getElementById('c');let ctx=cv.getContext('2d');ctx.strokeStyle='#22c55e';ctx.lineWidth=2;ctx.beginPath();let mx=Math.max(...d,1);let mn=Math.min(...d,0);d.forEach((v,i)=>{{let x=i/(d.length-1)*340;let y=75-((v-mn)/(mx-mn||1))*70;if(i==0)ctx.moveTo(x,y);else ctx.lineTo(x,y)}});ctx.stroke();</script></div>
-    <div class="card"><div>🏆 Estratégias V4</div><table>
-    <tr><td>RSI Forte</td><td>{stats['RSI Forte']['ops']} ops</td><td>${stats['RSI Forte']['lucro']:.2f}</td></tr>
-    <tr><td>RSI Normal</td><td>{stats['RSI Normal']['ops']} ops</td><td>${stats['RSI Normal']['lucro']:.2f}</td></tr>
-    <tr><td>Grid Inteligente</td><td>{stats['Grid Inteligente']['ops']} ops</td><td>${stats['Grid Inteligente']['lucro']:.2f}</td></tr>
-    <tr><td>Arbitragem</td><td>DESLIGADA</td><td>Economizando taxa</td></tr></table></div>
-    <div class="card"><div>📜 Histórico</div><div style="font-size:13px">{'<br>'.join(historico[-8:])}</div></div>
-    <p style="font-size:12px;color:#94a3b8">V4 Otimizado - Backtest +$31 em 30 dias | Atualiza a cada 15s</p></body></html>
-    """
+@app.route("/")
+def index():
+    total = wins + losses
+    wr = (wins/total*100) if total>0 else 0
+    return jsonify({
+        "versao": "V5 TESTNET",
+        "modo": MODO,
+        "status_binance": status_binance,
+        "saldo_testnet_usdt": round(saldo_testnet,2),
+        "capital_simulado": round(capital,2),
+        "lucro": round(lucro_total,2),
+        "taxa": round(taxa_total,2),
+        "win_rate": round(wr,1),
+        "wins": wins,
+        "losses": losses,
+        "total_ops": total,
+        "btc_preco_real_testnet": round(preco_btc_atual,2),
+        "rsi": round(rsi_atual,1),
+        "historico": historico[::-1]
+    })
 
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=10000)
+@app.route("/health")
+def health():
+    return "OK"
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT",10000)))

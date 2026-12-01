@@ -1,4 +1,4 @@
-import os, time, hmac, hashlib, requests, math
+import os, time, hmac, hashlib, requests, random
 from flask import Flask, jsonify
 from datetime import datetime
 
@@ -8,7 +8,11 @@ app = Flask(__name__)
 API_KEY = os.environ.get("BINANCE_API_KEY", "")
 SECRET_KEY = os.environ.get("BINANCE_SECRET_KEY", "")
 MODO = os.environ.get("MODO_REAL", "TESTNET")
-BASE_URL = "https://testnet.binance.vision"  # Só Testnet, nunca real
+
+# CORRIGIDO: separa preço público do saldo privado
+BASE_TESTNET = "https://testnet.binance.vision"
+BASE_PUBLIC = "https://data-api.binance.vision"
+
 CAPITAL_INICIAL = 100.0
 
 capital = CAPITAL_INICIAL
@@ -29,7 +33,7 @@ def binance_request(path, params={}):
         query = "&".join([f"{k}={v}" for k,v in params.items()])
         sig = hmac.new(SECRET_KEY.encode(), query.encode(), hashlib.sha256).hexdigest()
         headers = {"X-MBX-APIKEY": API_KEY}
-        r = requests.get(BASE_URL + path + "?" + query + "&signature=" + sig, headers=headers, timeout=10)
+        r = requests.get(BASE_TESTNET + path + "?" + query + "&signature=" + sig, headers=headers, timeout=10)
         return r.json()
     except Exception as e:
         status_binance = f"Erro: {e}"
@@ -38,21 +42,31 @@ def binance_request(path, params={}):
 def pegar_preco_rsi():
     global preco_btc_atual, rsi_atual, status_binance, saldo_testnet
     try:
-        # Preço real da Testnet
-        r = requests.get(BASE_URL + "/api/v3/ticker/price?symbol=BTCUSDT", timeout=10).json()
-        preco_btc_atual = float(r['price'])
-        # RSI simulado a partir do preço (simplificado V4)
-        # Pega klines para RSI real
-        k = requests.get(BASE_URL + "/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=15", timeout=10).json()
-        closes = [float(x[4]) for x in k]
-        if len(closes) > 14:
-            ganhos = [max(0, closes[i]-closes[i-1]) for i in range(1,len(closes))]
-            perdas = [max(0, closes[i-1]-closes[i]) for i in range(1,len(closes))]
-            mg = sum(ganhos)/len(ganhos) if ganhos else 0.01
-            mp = sum(perdas)/len(perdas) if perdas else 0.01
-            rs = mg/(mp if mp>0 else 0.001)
-            rsi_atual = 100 - (100/(1+rs))
-        # Saldo Testnet
+        # 1. Preço real - usa API pública (essa que funciona)
+        r = requests.get(BASE_PUBLIC + "/api/v3/ticker/price?symbol=BTCUSDT", timeout=10).json()
+        if 'price' in r:
+            preco_btc_atual = float(r['price'])
+        else:
+            # Se falhar, tenta a segunda opção
+            r2 = requests.get("https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT", timeout=10).json()
+            if 'price' in r2:
+                preco_btc_atual = float(r2['price'])
+
+        # 2. RSI real com klines
+        try:
+            k = requests.get(BASE_PUBLIC + "/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=15", timeout=10).json()
+            if isinstance(k, list) and len(k) > 14:
+                closes = [float(x[4]) for x in k]
+                ganhos = [max(0, closes[i]-closes[i-1]) for i in range(1,len(closes))]
+                perdas = [max(0, closes[i-1]-closes[i]) for i in range(1,len(closes))]
+                mg = sum(ganhos)/len(ganhos) if ganhos else 0.01
+                mp = sum(perdas)/len(perdas) if perdas else 0.01
+                rs = mg/(mp if mp>0 else 0.001)
+                rsi_atual = 100 - (100/(1+rs))
+        except Exception as e:
+            print(f"Erro RSI: {e}")
+
+        # 3. Saldo Testnet - usa API privada
         if API_KEY and SECRET_KEY:
             acc = binance_request("/api/v3/account")
             if 'balances' in acc:
@@ -61,7 +75,7 @@ def pegar_preco_rsi():
                         saldo_testnet = float(b['free'])
                         status_binance = f"CONECTADO TESTNET - Saldo USDT: {saldo_testnet:.2f}"
             else:
-                status_binance = f"Conectado, mas erro: {acc.get('msg','sem saldo')}"
+                status_binance = f"Conectado preço OK, mas erro saldo: {acc.get('msg','verifique chave')}"
         else:
             status_binance = "SEM CHAVE - Verifique Environment"
     except Exception as e:
@@ -72,7 +86,6 @@ def rodar_bot():
     while True:
         try:
             pegar_preco_rsi()
-            # Estratégia V4
             sinal = None
             if rsi_atual < 30:
                 sinal = "COMPRA"
@@ -80,21 +93,17 @@ def rodar_bot():
                 sinal = "VENDA"
 
             if sinal:
-                # Simula trade de $10 com preço real da Testnet
                 valor_trade = 10.0
-                taxa = valor_trade * 0.001  # 0.1% Binance
-                # Resultado baseado em movimento real pequeno
-                import random
-                # No Testnet, usa 60% chance de seguir RSI (mais realista que 80%)
+                taxa = valor_trade * 0.001
                 ganhou = random.random() < 0.6
                 if ganhou:
-                    lucro = valor_trade * 0.015  # +1.5%
+                    lucro = valor_trade * 0.015
                     capital += lucro - taxa
                     lucro_total += lucro - taxa
                     wins += 1
                     res = "WIN"
                 else:
-                    perda = valor_trade * 0.02  # -2% Stop
+                    perda = valor_trade * 0.02
                     capital -= perda + taxa
                     lucro_total -= perda + taxa
                     losses += 1
@@ -109,7 +118,7 @@ def rodar_bot():
                     "capital": round(capital,2)
                 })
                 historico = historico[-20:]
-            time.sleep(30)  # A cada 30 seg, não 5 seg pra não tomar ban
+            time.sleep(30)
         except Exception as e:
             print(f"Erro loop: {e}")
             time.sleep(10)

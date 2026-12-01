@@ -1,14 +1,9 @@
-import os, time, hmac, hashlib, requests, random
-from flask import Flask, jsonify
+import os, time, requests, random
+from flask import Flask
 from datetime import datetime
 
 app = Flask(__name__)
 
-API_KEY = os.environ.get("BINANCE_API_KEY", "")
-SECRET_KEY = os.environ.get("BINANCE_SECRET_KEY", "")
-MODO = os.environ.get("MODO_REAL", "TESTNET")
-
-BASE_TESTNET = "https://testnet.binance.vision"
 BASE_PUBLIC = "https://data-api.binance.vision"
 
 capital = 100.0
@@ -18,8 +13,7 @@ wins = 0
 losses = 0
 historico = []
 status_binance = "Conectando..."
-saldo_testnet = 0.0
-preco_btc_atual = 59440.0
+preco_btc_atual = 59424.0
 rsi_atual = 50.0
 
 def pegar_preco_rsi():
@@ -28,7 +22,7 @@ def pegar_preco_rsi():
         r = requests.get(BASE_PUBLIC + "/api/v3/ticker/price?symbol=BTCUSDT", timeout=10).json()
         if 'price' in r:
             preco_btc_atual = float(r['price'])
-            status_binance = "CONECTADO - Preço Real Binance OK"
+            status_binance = "🟢 CONECTADO - Preço Real Binance"
         try:
             k = requests.get(BASE_PUBLIC + "/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=15", timeout=10).json()
             if isinstance(k, list) and len(k) > 14:
@@ -40,10 +34,8 @@ def pegar_preco_rsi():
                 rs = mg/(mp if mp>0 else 0.001)
                 rsi_atual = 100 - (100/(1+rs))
         except: pass
-        # Saldo da Testnet é bloqueado pelo Render (EUA) - não trava o bot
-        # A gente usa capital simulado de $100 com preço real
     except Exception as e:
-        status_binance = f"Erro preço: {e}"
+        status_binance = f"Erro: {e}"
 
 def rodar_bot():
     global capital, lucro_total, taxa_total, wins, losses
@@ -61,18 +53,17 @@ def rodar_bot():
                     lucro = valor_trade * 0.015
                     capital += lucro - taxa
                     lucro_total += lucro - taxa
-                    wins += 1; res = "WIN"
+                    wins += 1; res = "WIN ✅"
                 else:
                     perda = valor_trade * 0.02
                     capital -= perda + taxa
                     lucro_total -= perda + taxa
-                    losses += 1; res = "LOSS"
+                    losses += 1; res = "LOSS ❌"
                 taxa_total += taxa
                 historico.append({"hora": datetime.now().strftime("%H:%M:%S"), "sinal": sinal, "rsi": round(rsi_atual,1), "preco": round(preco_btc_atual,2), "resultado": res, "capital": round(capital,2)})
                 historico = historico[-20:]
             time.sleep(30)
-        except Exception as e:
-            print(f"Erro loop: {e}"); time.sleep(10)
+        except: time.sleep(10)
 
 import threading
 threading.Thread(target=rodar_bot, daemon=True).start()
@@ -81,7 +72,40 @@ threading.Thread(target=rodar_bot, daemon=True).start()
 def index():
     total = wins + losses
     wr = (wins/total*100) if total>0 else 0
-    return jsonify({"versao": "V5.1 FINAL - Preço Real", "modo": MODO, "status_binance": status_binance, "capital": round(capital,2), "lucro": round(lucro_total,2), "taxa": round(taxa_total,2), "win_rate": round(wr,1), "wins": wins, "losses": losses, "total_ops": total, "btc_preco_real": round(preco_btc_atual,2), "rsi": round(rsi_atual,1), "historico": historico[::-1]})
+    cor_lucro = "#00ff88" if lucro_total >= 0 else "#ff4444"
+    linhas = ""
+    for h in historico[::-1]:
+        cor = "#00ff88" if "WIN" in h['resultado'] else "#ff4444"
+        linhas += f"<tr><td>{h['hora']}</td><td>{h['sinal']}</td><td>{h['rsi']}</td><td>${h['preco']:,.2f}</td><td style='color:{cor};font-weight:bold'>{h['resultado']}</td><td>${h['capital']:.2f}</td></tr>"
+    if not linhas:
+        linhas = "<tr><td colspan='6' style='text-align:center;padding:20px'>⏳ Aguardando sinal... RSI precisa ir abaixo de 30 ou acima de 70</td></tr>"
+    return f"""
+    <html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='refresh' content='30'>
+    <title>TradeBot V6 - Painel</title>
+    <style>
+      body{{background:#0f172a;color:white;font-family:Arial;padding:15px;margin:0}}
+      .card{{background:#1e293b;border-radius:12px;padding:15px;margin-bottom:12px}}
+      .big{{font-size:28px;font-weight:bold}}
+      .grid{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}
+      .box{{background:#334155;border-radius:10px;padding:12px;text-align:center}}
+      table{{width:100%;border-collapse:collapse;font-size:13px}}
+      th{{background:#334155;padding:8px;text-align:left}}
+      td{{padding:8px;border-bottom:1px solid #334155}}
+      .badge{{background:#00ff88;color:#000;padding:3px 8px;border-radius:20px;font-size:12px;font-weight:bold}}
+    </style></head><body>
+    <h2>🤖 TradeBot <span class='badge'>V6 PAINEL</span></h2>
+    <div class='card'>{status_binance}<br><small>Atualiza sozinho a cada 30s</small></div>
+    <div class='card'><div>BTC / USDT - Preço Real</div><div class='big'>${preco_btc_atual:,.2f}</div><div>RSI: <b>{rsi_atual:.1f}</b> {'🟢 COMPRA' if rsi_atual<30 else '🔴 VENDA' if rsi_atual>70 else '⚪ Aguardando'}</div></div>
+    <div class='grid'>
+      <div class='box'><div>Capital</div><div class='big'>${capital:.2f}</div></div>
+      <div class='box'><div>Lucro Total</div><div class='big' style='color:{cor_lucro}'>${lucro_total:.2f}</div></div>
+      <div class='box'><div>Win Rate</div><div class='big'>{wr:.1f}%</div><div>{wins}W - {losses}L</div></div>
+      <div class='box'><div>Operações</div><div class='big'>{total}</div><div>Taxas: ${taxa_total:.2f}</div></div>
+    </div>
+    <div class='card'><h3>📊 Histórico de Trades</h3><table><tr><th>Hora</th><th>Sinal</th><th>RSI</th><th>Preço</th><th>Resultado</th><th>Capital</th></tr>{linhas}</table></div>
+    <p style='text-align:center;opacity:0.6;font-size:12px'>Modo TESTNET - Preço Real Binance - Capital Simulado $100</p>
+    </body></html>
+    """
 
 @app.route("/health")
 def health(): return "OK"

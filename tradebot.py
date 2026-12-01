@@ -8,16 +8,9 @@ BASE_PUBLIC = "https://data-api.binance.vision"
 config = {
     "intervalo": "1m",
     "valor_trade": 10.0,
-    "rsi_ativo": True,
-    "rsi_compra": 40,
-    "rsi_venda": 60,
-    "rsi_take": 1.5,
-    "rsi_stop": 2.0,
-    "ma9_ativo": False,
-    "ma_periodo": 9,
-    "ma_toque_pct": 0.15,
-    "ma_take": 1.0,
-    "ma_stop": 1.0,
+    "rsi_ativo": True, "rsi_compra": 40, "rsi_venda": 60, "rsi_take": 1.5, "rsi_stop": 2.0,
+    "ma9_ativo": True, "ma9_toque_pct": 0.15, "ma9_take": 1.0, "ma9_stop": 1.0,
+    "ma21_ativo": False, "ma21_toque_pct": 0.15, "ma21_take": 1.0, "ma21_stop": 1.0,
 }
 
 capital = 100.0
@@ -26,12 +19,15 @@ taxa_total = 0.0
 wins = 0
 losses = 0
 historico = []
+comparativo_trades = []
 curva_capital = [{"hora": datetime.now().strftime("%H:%M:%S"), "capital": 100.0}]
 status_binance = "Conectando..."
 preco_btc_atual = 59520.0
 rsi_atual = 50.0
 ma9_atual = 0.0
-dist_ma = 0.0
+ma21_atual = 0.0
+dist_ma9 = 0.0
+dist_ma21 = 0.0
 rsi_hist = []
 ultimo_trade = 0
 klines_cache = {}
@@ -61,7 +57,7 @@ def pegar_dados_intervalo(intervalo):
     return []
 
 def pegar_dados():
-    global preco_btc_atual, rsi_atual, status_binance, klines_cache, ma9_atual, dist_ma, rsi_hist
+    global preco_btc_atual, rsi_atual, status_binance, klines_cache, ma9_atual, ma21_atual, dist_ma9, dist_ma21, rsi_hist
     try:
         r = requests.get(BASE_PUBLIC + "/api/v3/ticker/price?symbol=BTCUSDT", timeout=5).json()
         if 'price' in r:
@@ -75,9 +71,10 @@ def pegar_dados():
             closes = [x["c"] for x in kl]
             rsi_hist = calc_rsi_series(closes)
             rsi_atual = rsi_hist[-1] if rsi_hist else 50
-            ma9_atual = calc_ma(closes, config["ma_periodo"])
-            if ma9_atual > 0:
-                dist_ma = ((preco_btc_atual - ma9_atual) / ma9_atual) * 100
+            ma9_atual = calc_ma(closes, 9)
+            ma21_atual = calc_ma(closes, 21)
+            if ma9_atual > 0: dist_ma9 = ((preco_btc_atual - ma9_atual) / ma9_atual) * 100
+            if ma21_atual > 0: dist_ma21 = ((preco_btc_atual - ma21_atual) / ma21_atual) * 100
     except Exception as e:
         status_binance = f"Erro: {e}"
 
@@ -87,41 +84,35 @@ def checar_rsi():
     if rsi_atual > config["rsi_venda"]: return "VENDA", f"RSI {rsi_atual:.1f} > {config['rsi_venda']}"
     return None, f"RSI {rsi_atual:.1f} aguardando"
 
-def checar_ma9():
-    if not config["ma9_ativo"]: return None, ""
-    if ma9_atual == 0: return None, "Sem MA"
-    toque = abs(dist_ma) <= config["ma_toque_pct"]
-    if not toque: return None, f"Longe MA9 ({dist_ma:.2f}%)"
-    if dist_ma >= 0: return "COMPRA", f"Tocou MA9 por cima (+{dist_ma:.2f}%)"
-    else: return "VENDA", f"Tocou MA9 por baixo ({dist_ma:.2f}%)"
+def checar_ma(ma_val, dist, ativo, toque_pct, nome):
+    if not ativo: return None, ""
+    if ma_val == 0: return None, f"Sem {nome}"
+    if abs(dist) > toque_pct: return None, f"Longe {nome} ({dist:.2f}%)"
+    if dist >= 0: return "COMPRA", f"Tocou {nome} por cima (+{dist:.2f}%)"
+    else: return "VENDA", f"Tocou {nome} por baixo ({dist:.2f}%)"
 
-def calcular_comparativo():
-    # Agrupa por estratégia
+def calcular_comparativo(filtro="all"):
+    agora_ms = time.time() * 1000
+    limite = 0
+    if filtro == "1h": limite = agora_ms - 3600*1000
+    elif filtro == "24h": limite = agora_ms - 24*3600*1000
     grupos = {}
-    for h in historico:
-        nome = h.get("strat", "RSI")
-        if nome not in grupos:
-            grupos[nome] = {"nome": nome, "ops": 0, "wins": 0, "losses": 0, "lucro": 0.0, "melhor": 0.0, "pior": 0.0}
+    for t in comparativo_trades:
+        if t["timestamp"] < limite: continue
+        nome = t["strat"]
+        if nome not in grupos: grupos[nome] = {"nome": nome, "ops": 0, "wins": 0, "losses": 0, "lucro": 0.0}
         g = grupos[nome]
-        g["ops"] += 1
-        lucro_trade = h.get("lucro", 0)
-        g["lucro"] += lucro_trade
-        if "WIN" in h["resultado"]:
-            g["wins"] += 1
-        else:
-            g["losses"] += 1
-        g["melhor"] = max(g["melhor"], lucro_trade)
-        g["pior"] = min(g["pior"], lucro_trade)
-    for g in grupos.values():
+        g["ops"] += 1; g["lucro"] += t["lucro"]
+        if t["win"]: g["wins"] += 1
+        else: g["losses"] += 1
+    lista = []
+    for nome, g in grupos.items():
         g["win_rate"] = round((g["wins"]/g["ops"]*100) if g["ops"]>0 else 0, 1)
         g["lucro"] = round(g["lucro"], 2)
-        g["melhor"] = round(g["melhor"], 2)
-        g["pior"] = round(g["pior"], 2)
-    lista = list(grupos.values())
-    # Ordena por lucro
+        lista.append(g)
     lista.sort(key=lambda x: x["lucro"], reverse=True)
-    melhor = lista[0]["nome"] if lista and lista[0]["ops"] >= 2 else None
-    return {"lista": lista, "melhor": melhor}
+    melhor = lista[0]["nome"] if lista and lista[0]["ops"] >= 1 else None
+    return {"lista": lista, "melhor": melhor, "filtro": filtro}
 
 def rodar_bot():
     global capital, lucro_total, taxa_total, wins, losses, historico, ultimo_trade, curva_capital
@@ -130,16 +121,25 @@ def rodar_bot():
             pegar_dados()
             agora = time.time()
             if agora - ultimo_trade >= 30:
-                sinal_rsi, motivo_rsi = checar_rsi()
-                sinal_ma, motivo_ma = checar_ma9()
+                sr, mr = checar_rsi()
+                s9, m9 = checar_ma(ma9_atual, dist_ma9, config["ma9_ativo"], config["ma9_toque_pct"], "MA9")
+                s21, m21 = checar_ma(ma21_atual, dist_ma21, config["ma21_ativo"], config["ma21_toque_pct"], "MA21")
+                sinais = []
+                if sr: sinais.append(("RSI", sr, mr, config["rsi_take"]/100, config["rsi_stop"]/100))
+                if s9: sinais.append(("MA9", s9, m9, config["ma9_take"]/100, config["ma9_stop"]/100))
+                if s21: sinais.append(("MA21", s21, m21, config["ma21_take"]/100, config["ma21_stop"]/100))
                 sinal = None; motivo = ""; take_pct = 1.5; stop_pct = 2.0; strat_nome = ""
-                if sinal_rsi and sinal_ma and sinal_rsi != sinal_ma:
-                    sinal = None; motivo = f"Conflito RSI {sinal_rsi} x MA9 {sinal_ma}"
-                elif sinal_rsi:
-                    sinal = sinal_rsi; motivo = motivo_rsi; take_pct = config["rsi_take"]/100; stop_pct = config["rsi_stop"]/100; strat_nome = "RSI"
-                    if sinal_ma == sinal: motivo += " + MA9 confirmou ✅"; strat_nome = "RSI+MA9"
-                elif sinal_ma:
-                    sinal = sinal_ma; motivo = motivo_ma; take_pct = config["ma_take"]/100; stop_pct = config["ma_stop"]/100; strat_nome = "MA9"
+                if sinais:
+                    dirs = set([s[1] for s in sinais])
+                    if len(dirs) > 1:
+                        motivo = "Conflito " + " x ".join([f"{s[0]} {s[1]}" for s in sinais])
+                    else:
+                        sinal = sinais[0][1]
+                        nomes = "+".join([s[0] for s in sinais])
+                        strat_nome = nomes
+                        motivo = " + ".join([s[2] for s in sinais])
+                        take_pct = sum([s[3] for s in sinais]) / len(sinais)
+                        stop_pct = sum([s[4] for s in sinais]) / len(sinais)
                 if sinal:
                     ultimo_trade = agora
                     entrada = preco_btc_atual
@@ -157,9 +157,11 @@ def rodar_bot():
                         lucro_trade = -(valor_trade * stop_pct + taxa)
                         capital += lucro_trade; lucro_total += lucro_trade; losses += 1; res = "LOSS ❌"
                     taxa_total += taxa
-                    historico.append({"hora": datetime.now().strftime("%H:%M:%S"), "sinal": sinal, "strat": strat_nome, "rsi": round(rsi_atual,1), "ma9": round(ma9_atual,2), "dist_ma": round(dist_ma,2), "motivo": motivo, "entrada": round(entrada,2), "saida": round(saida,2), "stop": round(stop,2), "take": round(take,2), "lucro": round(lucro_trade,2), "resultado": res, "capital": round(capital,2), "timestamp": int(agora*1000), "intervalo": config["intervalo"]})
+                    ts_ms = int(agora*1000)
+                    comparativo_trades.append({"strat": strat_nome, "lucro": round(lucro_trade,2), "win": ganhou, "timestamp": ts_ms})
+                    historico.append({"hora": datetime.now().strftime("%H:%M:%S"), "sinal": sinal, "strat": strat_nome, "rsi": round(rsi_atual,1), "ma9": round(ma9_atual,2), "ma21": round(ma21_atual,2), "dist_ma9": round(dist_ma9,2), "dist_ma21": round(dist_ma21,2), "motivo": motivo, "entrada": round(entrada,2), "saida": round(saida,2), "stop": round(stop,2), "take": round(take,2), "lucro": round(lucro_trade,2), "resultado": res, "capital": round(capital,2), "timestamp": ts_ms, "intervalo": config["intervalo"]})
                     curva_capital.append({"hora": datetime.now().strftime("%H:%M:%S"), "capital": round(capital,2)})
-                    if len(historico) > 50: del historico[0]
+                    if len(historico) > 100: del historico[0]
                     if len(curva_capital) > 50: del curva_capital[0]
             time.sleep(5)
         except: time.sleep(5)
@@ -172,19 +174,22 @@ def api_dados():
     iv = request.args.get("intervalo")
     if iv in ["1m","5m","15m","1h"]:
         config["intervalo"] = iv
+    filtro = request.args.get("filtro", "all")
     total = wins + losses
     wr = (wins/total*100) if total>0 else 0
-    sr, mr = checar_rsi(); sm, mm = checar_ma9()
-    comp = calcular_comparativo()
-    return jsonify({"preco": preco_btc_atual, "rsi": round(rsi_atual,1), "rsi_hist": [round(x,1) for x in rsi_hist], "ma9": round(ma9_atual,2), "dist_ma": round(dist_ma,2), "sinal_rsi": sr, "motivo_rsi": mr, "sinal_ma": sm, "motivo_ma": mm, "capital": round(capital,2), "lucro": round(lucro_total,2), "taxa": round(taxa_total,2), "wins": wins, "losses": losses, "total": total, "win_rate": round(wr,1), "status": status_binance, "historico": historico[::-1], "klines": klines_cache.get(config["intervalo"], []), "curva": curva_capital, "intervalo": config["intervalo"], "config": config, "comparativo": comp})
+    sr, mr = checar_rsi()
+    s9, m9 = checar_ma(ma9_atual, dist_ma9, config["ma9_ativo"], config["ma9_toque_pct"], "MA9")
+    s21, m21 = checar_ma(ma21_atual, dist_ma21, config["ma21_ativo"], config["ma21_toque_pct"], "MA21")
+    comp = calcular_comparativo(filtro)
+    return jsonify({"preco": preco_btc_atual, "rsi": round(rsi_atual,1), "rsi_hist": [round(x,1) for x in rsi_hist], "ma9": round(ma9_atual,2), "ma21": round(ma21_atual,2), "dist_ma9": round(dist_ma9,2), "dist_ma21": round(dist_ma21,2), "sinal_rsi": sr, "motivo_rsi": mr, "sinal_ma9": s9, "motivo_ma9": m9, "sinal_ma21": s21, "motivo_ma21": m21, "capital": round(capital,2), "lucro": round(lucro_total,2), "taxa": round(taxa_total,2), "wins": wins, "losses": losses, "total": total, "win_rate": round(wr,1), "status": status_binance, "historico": historico[::-1], "klines": klines_cache.get(config["intervalo"], []), "curva": curva_capital, "intervalo": config["intervalo"], "config": config, "comparativo": comp})
 
 @app.route("/api/config", methods=["POST"])
 def salvar_config():
     try:
         d = request.get_json()
-        for k in ["rsi_ativo","ma9_ativo","rsi_compra","rsi_venda","rsi_take","rsi_stop","ma_toque_pct","ma_take","ma_stop","valor_trade"]:
+        for k in ["rsi_ativo","ma9_ativo","ma21_ativo","rsi_compra","rsi_venda","rsi_take","rsi_stop","ma9_toque_pct","ma9_take","ma9_stop","ma21_toque_pct","ma21_take","ma21_stop","valor_trade"]:
             if k in d:
-                if k in ["rsi_ativo","ma9_ativo"]: config[k] = bool(d[k])
+                if k in ["rsi_ativo","ma9_ativo","ma21_ativo"]: config[k] = bool(d[k])
                 else: config[k] = float(d[k])
         return jsonify({"ok": True, "config": config})
     except Exception as e:
@@ -194,7 +199,7 @@ def salvar_config():
 def index():
     return """
     <html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
-    <title>TradeBot V7.6 PRO - Comparador</title>
+    <title>TradeBot V7.8 PRO</title>
     <style>
       *{box-sizing:border-box} body{background:#0b0e11;color:#eaecef;font-family:Inter,Arial;padding:12px;margin:0}
       .top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
@@ -203,7 +208,7 @@ def index():
       .big{font-size:30px;font-weight:800} .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
       .box{background:#2b3139;border-radius:10px;padding:12px;text-align:center} .box small{opacity:.7}
       table{width:100%;border-collapse:collapse;font-size:12px;min-width:700px} th{background:#2b3139;padding:8px;text-align:left} td{padding:8px;border-bottom:1px solid #2b3139;white-space:nowrap}
-      canvas{width:100%;background:#0b0e11;border-radius:8px}
+      canvas{width:100%;background:#0b0e11;border-radius:8px;touch-action:manipulation}
       .btn{padding:8px 14px;border-radius:20px;border:1px solid #2b3139;background:#2b3139;color:#fff;cursor:pointer;font-weight:bold}
       .btn.active{background:#f0b90b;color:#000;border-color:#f0b90b}
       .ma-btn{padding:6px 12px;border-radius:20px;border:1px solid #444;background:#1e2329;color:#fff;cursor:pointer;font-size:12px}
@@ -223,91 +228,110 @@ def index():
       .comp-card{border-radius:12px;padding:14px;text-align:center;border:2px solid #333;background:#2b3139;position:relative}
       .comp-card.vencedora{border-color:#f0b90b;background:#3a2f00}
       .crown{position:absolute;top:-10px;left:50%;transform:translateX(-50%);background:#f0b90b;color:#000;font-size:11px;font-weight:800;padding:2px 10px;border-radius:20px}
+      .zoom-btn{padding:8px 14px;border-radius:8px;background:#2b3139;color:#fff;border:1px solid #444;cursor:pointer;font-weight:bold;font-size:16px}
+      .detail-box{background:#0b0e11;border:1px solid #f0b90b;border-radius:10px;padding:12px;margin-top:10px;display:none}
     </style></head><body>
-    <div class='top'><h2 style='margin:0'>🤖 TradeBot <span class='badge'>V7.6 PRO</span></h2><span id='status'>Conectando...</span></div>
-
+    <div class='top'><h2 style='margin:0'>🤖 TradeBot <span class='badge'>V7.8 PRO</span></h2><span id='status'>Conectando...</span></div>
     <div class='card' style='border:2px solid #f0b90b;background:linear-gradient(135deg,#1e2329,#2a2a00)'>
-      <h3 style='margin:0 0 4px'>🏆 Qual Estratégia Tá Melhor? - Comparador de Amanhã</h3>
-      <p style='font-size:12px;opacity:.7;margin:0 0 10px'>Deixa rodar hoje, amanhã esse painel te fala qual usar.</p>
-      <div id='recomendacao' style='background:#0b0e11;border:1px solid #f0b90b;border-radius:10px;padding:12px;text-align:center;font-weight:bold;font-size:15px;margin-bottom:12px'>⏳ Aguardando 2+ operações pra comparar...</div>
+      <h3 style='margin:0 0 8px'>🏆 Comparador - Qual Estratégia Tá Melhor?</h3>
+      <div class='toolbar'><span style='font-size:13px'>Filtro:</span><button class='btn active' id='f-all' onclick="setFiltro('all')">Tudo</button><button class='btn' id='f-24h' onclick="setFiltro('24h')">Últimas 24h</button><button class='btn' id='f-1h' onclick="setFiltro('1h')">Última 1h</button><span style='font-size:11px;opacity:.6'>Use 1h depois que mudar a config!</span></div>
+      <div id='recomendacao' style='background:#0b0e11;border:1px solid #f0b90b;border-radius:10px;padding:12px;text-align:center;font-weight:bold;font-size:15px;margin-bottom:12px'>⏳ Aguardando...</div>
       <div class='grid' id='comparativo' style='grid-template-columns:1fr 1fr 1fr'></div>
-      <div style='font-size:11px;opacity:.6;margin-top:10px;text-align:center'>Lucro já desconta taxas e Stop. Vencedora = maior lucro total.</div>
     </div>
-
     <div class='card' style='border:2px solid #f0b90b'>
-      <h3 style='margin:0 0 10px'>⚙️ Estratégias - Liga / Desliga</h3>
-      <div class='strat-card on' id='card-rsi'>
-        <div class='switch'><div><b>📊 ESTRATÉGIA RSI</b></div><div class='toggle on' id='toggle-rsi' onclick="toggleStrat('rsi')"></div></div>
-        <div class='cfg-grid'>
-          <div class='field'><label>🟢 RSI COMPRA abaixo de</label><input id='rsi_compra' type='number' value='40'></div>
-          <div class='field'><label>🔴 RSI VENDA acima de</label><input id='rsi_venda' type='number' value='60'></div>
-          <div class='field'><label>✅ RSI - Take %</label><input id='rsi_take' type='number' step='0.1' value='1.5'></div>
-          <div class='field'><label>🛑 RSI - Stop %</label><input id='rsi_stop' type='number' step='0.1' value='2'></div>
-        </div>
-        <div id='status-rsi' style='margin-top:8px;font-size:13px'>⏳</div>
-      </div>
-      <div class='strat-card' id='card-ma9'>
-        <div class='switch'><div><b>📈 ESTRATÉGIA MA 9 - Pullback</b></div><div class='toggle' id='toggle-ma9' onclick="toggleStrat('ma9')"></div></div>
-        <div class='cfg-grid'>
-          <div class='field'><label>🎯 Toque MA (%)</label><input id='ma_toque_pct' type='number' step='0.05' value='0.15'></div>
-          <div class='field'><label>💵 Valor Trade ($)</label><input id='valor_trade' type='number' value='10'></div>
-          <div class='field'><label>✅ MA9 - Take %</label><input id='ma_take' type='number' step='0.1' value='1.0'></div>
-          <div class='field'><label>🛑 MA9 - Stop %</label><input id='ma_stop' type='number' step='0.1' value='1.0'></div>
-        </div>
-        <div id='status-ma9' style='margin-top:8px;font-size:13px'>⏳</div>
-      </div>
-      <button class='btn-save' onclick="salvar()">💾 SALVAR TUDO</button>
-      <div id='msg' style='text-align:center;margin-top:8px;font-weight:bold'></div>
+      <h3 style='margin:0 0 10px'>⚙️ Estratégias</h3>
+      <div class='strat-card on' id='card-rsi'><div class='switch'><div><b>📊 RSI</b></div><div class='toggle on' id='toggle-rsi' onclick="toggleStrat('rsi')"></div></div><div class='cfg-grid'><div class='field'><label>RSI COMPRA</label><input id='rsi_compra' type='number' value='40'></div><div class='field'><label>RSI VENDA</label><input id='rsi_venda' type='number' value='60'></div><div class='field'><label>RSI Take %</label><input id='rsi_take' type='number' step='0.1' value='1.5'></div><div class='field'><label>RSI Stop %</label><input id='rsi_stop' type='number' step='0.1' value='2'></div></div><div id='status-rsi' style='margin-top:8px;font-size:13px'>⏳</div></div>
+      <div class='strat-card on' id='card-ma9'><div class='switch'><div><b>📈 MA 9 - Pullback</b></div><div class='toggle on' id='toggle-ma9' onclick="toggleStrat('ma9')"></div></div><div class='cfg-grid'><div class='field'><label>MA9 Toque %</label><input id='ma9_toque_pct' type='number' step='0.05' value='0.15'></div><div class='field'><label>MA9 Take %</label><input id='ma9_take' type='number' step='0.1' value='1.0'></div><div class='field'><label>MA9 Stop %</label><input id='ma9_stop' type='number' step='0.1' value='1.0'></div><div class='field'><label>Valor Trade ($)</label><input id='valor_trade' type='number' value='10'></div></div><div id='status-ma9' style='margin-top:8px;font-size:13px'>⏳</div></div>
+      <div class='strat-card' id='card-ma21'><div class='switch'><div><b>📈 MA 21 - Pullback</b><br><small style='opacity:.7'>Mesma lógica da MA 9, mas mais lenta e mais forte</small></div><div class='toggle' id='toggle-ma21' onclick="toggleStrat('ma21')"></div></div><div class='cfg-grid'><div class='field'><label>MA21 Toque %</label><input id='ma21_toque_pct' type='number' step='0.05' value='0.15'></div><div class='field'><label>MA21 Take %</label><input id='ma21_take' type='number' step='0.1' value='1.0'></div><div class='field'><label>MA21 Stop %</label><input id='ma21_stop' type='number' step='0.1' value='1.0'></div><div class='field'><label>💡 Dica</label><div style='background:#0b0e11;border:1px solid #444;border-radius:8px;padding:10px;font-size:12px'>MA 21 opera menos que a MA 9, mas quando opera, costuma ser mais certeira.</div></div></div><div id='status-ma21' style='margin-top:8px;font-size:13px'>⏳</div></div>
+      <button class='btn-save' onclick="salvar()">💾 SALVAR TUDO</button><div id='msg' style='text-align:center;margin-top:8px;font-weight:bold'></div>
     </div>
-
-    <div class='card'><div style='opacity:.7;font-size:13px'>BTC/USDT • Binance Real • <span id='iv-label'>1m</span></div><div class='big' id='preco'>$ --</div><div id='rsi-line'>RSI: --</div><div id='ma-line' style='margin-top:4px'>MA 9: --</div></div>
+    <div class='card'><div style='opacity:.7;font-size:13px'>BTC/USDT • Binance Real • <span id='iv-label'>1m</span></div><div class='big' id='preco'>$ --</div><div id='rsi-line'>RSI: --</div><div id='ma-line' style='margin-top:4px'>MA: --</div></div>
     <div class='card'>
-      <h3 style='margin:0 0 8px'>📈 Gráfico de Candles</h3>
-      <div class='toolbar'><span style='font-size:13px;opacity:.8'>Tempo:</span><button class='btn active' onclick="setIntervalo('1m',this)">1m</button><button class='btn' onclick="setIntervalo('5m',this)">5m</button><button class='btn' onclick="setIntervalo('15m',this)">15m</button><button class='btn' onclick="setIntervalo('1h',this)">1h</button></div>
-      <div class='toolbar'><span style='font-size:13px;opacity:.8'>Médias:</span><button class='ma-btn active' id='ma9btn' style='color:#2962ff' onclick="toggleMA(9)">MA 9</button><button class='ma-btn' id='ma21btn' style='color:#ff9800' onclick="toggleMA(21)">MA 21</button><button class='ma-btn' id='ma50btn' style='color:#e040fb' onclick="toggleMA(50)">MA 50</button></div>
-      <canvas id='chart' height='280'></canvas>
+      <h3 style='margin:0 0 8px'>📈 Gráfico de Candles - Clique num candle pra ver detalhes</h3>
+      <div class='toolbar'><span>Tempo:</span><button class='btn active' onclick="setIntervalo('1m',this)">1m</button><button class='btn' onclick="setIntervalo('5m',this)">5m</button><button class='btn' onclick="setIntervalo('15m',this)">15m</button><button class='btn' onclick="setIntervalo('1h',this)">1h</button><span style='margin-left:10px'>Zoom:</span><button class='zoom-btn' onclick="zoomOut()">➖</button><button class='zoom-btn' onclick="zoomIn()">➕</button><button class='zoom-btn' onclick="zoomReset()">🔄 Reset</button><span id='zoom-label' style='font-size:12px'>Mostrando 100 candles</span></div>
+      <div class='toolbar'><span>Médias:</span><button class='ma-btn active' id='ma9btn' style='color:#2962ff' onclick="toggleMA(9)">MA 9</button><button class='ma-btn' id='ma21btn' style='color:#ff9800' onclick="toggleMA(21)">MA 21</button><button class='ma-btn' id='ma50btn' style='color:#e040fb' onclick="toggleMA(50)">MA 50</button><span style='font-size:11px;opacity:.6'>— Vermelha tracejada = Stop • — Verde tracejada = Take</span></div>
+      <canvas id='chart' height='320'></canvas>
+      <div id='candle-detail' class='detail-box'></div>
       <h3 style='margin:14px 0 8px'>📉 RSI</h3><canvas id='rsiChart' height='120'></canvas>
     </div>
-    <div class='grid'>
-      <div class='box'><small>Capital</small><div class='big' id='capital'>$100</div></div>
-      <div class='box'><small>Lucro Total</small><div class='big' id='lucro'>$0</div></div>
-      <div class='box'><small>Win Rate</small><div class='big' id='wr'>0%</div><div id='wl' style='font-size:12px'>0W - 0L</div></div>
-      <div class='box'><small>Operações</small><div class='big' id='total'>0</div><div id='taxa' style='font-size:12px'>Taxas: $0</div></div>
-    </div>
-    <div class='card'><h3 style='margin:0 0 8px'>💰 Curva do Capital</h3><canvas id='equity' height='120'></canvas></div>
-    <div class='card'><h3 style='margin:0 0 8px'>📊 Histórico - Com Lucro por Trade</h3><table><thead><tr><th>Hora</th><th>Estratégia</th><th>Sinal</th><th>Motivo</th><th>Entrada</th><th>Saída</th><th>Lucro</th><th>Resultado</th><th>Capital</th></tr></thead><tbody id='hist'></tbody></table></div>
+    <div class='grid'><div class='box'><small>Capital</small><div class='big' id='capital'>$100</div></div><div class='box'><small>Lucro Total</small><div class='big' id='lucro'>$0</div></div><div class='box'><small>Win Rate</small><div class='big' id='wr'>0%</div><div id='wl' style='font-size:12px'>0W - 0L</div></div><div class='box'><small>Operações</small><div class='big' id='total'>0</div><div id='taxa' style='font-size:12px'>Taxas: $0</div></div></div>
+    <div class='card'><h3>💰 Curva do Capital</h3><canvas id='equity' height='120'></canvas></div>
+    <div class='card'><h3>📊 Histórico</h3><table><thead><tr><th>Hora</th><th>Estratégia</th><th>Sinal</th><th>Motivo</th><th>Entrada</th><th>Saída</th><th>Stop</th><th>Take</th><th>Lucro</th><th>Resultado</th></tr></thead><tbody id='hist'></tbody></table></div>
     <script>
-    let intervalo='1m'; let masAtivas={9:true,21:false,50:false}; let rsiAtivo=true; let ma9Ativo=false; let cfgAtual={rsi_compra:40,rsi_venda:60};
+    let intervalo='1m'; let masAtivas={9:true,21:false,50:false}; let rsiAtivo=true; let ma9Ativo=true; let ma21Ativo=false; let cfgAtual={rsi_compra:40,rsi_venda:60}; let filtroAtual='all'; let zoomLevel=100; let lastData=null; let selectedCandle=null;
+    function setFiltro(f){ filtroAtual=f; ['all','24h','1h'].forEach(x=>document.getElementById('f-'+x).classList.toggle('active', x===f)); load(); }
+    function zoomIn(){ zoomLevel=Math.max(20, zoomLevel-20); document.getElementById('zoom-label').innerText='Mostrando '+zoomLevel+' candles'; load(); }
+    function zoomOut(){ zoomLevel=Math.min(100, zoomLevel+20); document.getElementById('zoom-label').innerText='Mostrando '+zoomLevel+' candles'; load(); }
+    function zoomReset(){ zoomLevel=100; document.getElementById('zoom-label').innerText='Mostrando 100 candles'; load(); }
     function toggleStrat(qual){
       if(qual==='rsi'){ rsiAtivo=!rsiAtivo; document.getElementById('toggle-rsi').classList.toggle('on', rsiAtivo); document.getElementById('card-rsi').classList.toggle('on', rsiAtivo); }
-      else{ ma9Ativo=!ma9Ativo; document.getElementById('toggle-ma9').classList.toggle('on', ma9Ativo); document.getElementById('card-ma9').classList.toggle('on', ma9Ativo); }
+      else if(qual==='ma9'){ ma9Ativo=!ma9Ativo; document.getElementById('toggle-ma9').classList.toggle('on', ma9Ativo); document.getElementById('card-ma9').classList.toggle('on', ma9Ativo); }
+      else{ ma21Ativo=!ma21Ativo; document.getElementById('toggle-ma21').classList.toggle('on', ma21Ativo); document.getElementById('card-ma21').classList.toggle('on', ma21Ativo); }
       salvar();
     }
     async function salvar(){
-      const dados={rsi_ativo:rsiAtivo, ma9_ativo:ma9Ativo, rsi_compra:parseFloat(document.getElementById('rsi_compra').value), rsi_venda:parseFloat(document.getElementById('rsi_venda').value), rsi_take:parseFloat(document.getElementById('rsi_take').value), rsi_stop:parseFloat(document.getElementById('rsi_stop').value), ma_toque_pct:parseFloat(document.getElementById('ma_toque_pct').value), ma_take:parseFloat(document.getElementById('ma_take').value), ma_stop:parseFloat(document.getElementById('ma_stop').value), valor_trade:parseFloat(document.getElementById('valor_trade').value)};
+      const dados={rsi_ativo:rsiAtivo, ma9_ativo:ma9Ativo, ma21_ativo:ma21Ativo, rsi_compra:parseFloat(document.getElementById('rsi_compra').value), rsi_venda:parseFloat(document.getElementById('rsi_venda').value), rsi_take:parseFloat(document.getElementById('rsi_take').value), rsi_stop:parseFloat(document.getElementById('rsi_stop').value), ma9_toque_pct:parseFloat(document.getElementById('ma9_toque_pct').value), ma9_take:parseFloat(document.getElementById('ma9_take').value), ma9_stop:parseFloat(document.getElementById('ma9_stop').value), ma21_toque_pct:parseFloat(document.getElementById('ma21_toque_pct').value), ma21_take:parseFloat(document.getElementById('ma21_take').value), ma21_stop:parseFloat(document.getElementById('ma21_stop').value), valor_trade:parseFloat(document.getElementById('valor_trade').value)};
       const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(dados)});
       const j=await r.json(); const m=document.getElementById('msg');
-      if(j.ok){ m.style.color='#0ecb81'; m.innerText='✅ Salvo! RSI '+(rsiAtivo?'ON':'OFF')+' • MA9 '+(ma9Ativo?'ON':'OFF'); } else { m.style.color='#f6465d'; m.innerText='Erro'; }
+      if(j.ok){ m.style.color='#0ecb81'; m.innerText='✅ Salvo! RSI '+(rsiAtivo?'ON':'OFF')+' • MA9 '+(ma9Ativo?'ON':'OFF')+' • MA21 '+(ma21Ativo?'ON':'OFF'); } else { m.style.color='#f6465d'; m.innerText='Erro'; }
       setTimeout(()=>m.innerText='',3000); load();
     }
-    function setIntervalo(iv, el){ intervalo=iv; document.querySelectorAll('.btn').forEach(b=>b.classList.remove('active')); el.classList.add('active'); document.getElementById('iv-label').innerText=iv; load(); }
+    function setIntervalo(iv, el){ intervalo=iv; document.querySelectorAll('.btn').forEach(b=>{ if(b.id.startsWith('f-')) return; b.classList.remove('active'); }); el.classList.add('active'); document.getElementById('iv-label').innerText=iv; load(); }
     function toggleMA(n){ masAtivas[n]=!masAtivas[n]; document.getElementById('ma'+n+'btn').classList.toggle('active', masAtivas[n]); load(); }
     function calcMA(klines, periodo){ let res=[]; for(let i=0;i<klines.length;i++){ if(i<periodo-1){res.push(null); continue;} let s=0; for(let j=i-periodo+1;j<=i;j++) s+=klines[j].c; res.push(s/periodo); } return res; }
+    function calcRSIForIndex(klines, idx){
+      if(idx<14) return 50;
+      let closes=klines.map(k=>k.c);
+      let ganhos=[], perdas=[];
+      for(let j=idx-13;j<=idx;j++){ ganhos.push(Math.max(0,closes[j]-closes[j-1])); perdas.push(Math.max(0,closes[j-1]-closes[j])); }
+      let mg=ganhos.reduce((a,b)=>a+b,0)/ganhos.length; let mp=perdas.reduce((a,b)=>a+b,0)/perdas.length;
+      let rs=mg/(mp||0.001); return 100-(100/(1+rs));
+    }
     function drawCandles(klines, trades){
       const c=document.getElementById('chart'); const ctx=c.getContext('2d');
-      const W=c.width=c.clientWidth*2, H=c.height=280*2; ctx.clearRect(0,0,W,H);
+      const W=c.width=c.clientWidth*2, H=c.height=320*2; ctx.clearRect(0,0,W,H);
       if(!klines.length) return;
-      let mn=Math.min(...klines.map(k=>k.l)), mx=Math.max(...klines.map(k=>k.h)); let pad=(mx-mn)*0.1||1; mn-=pad; mx+=pad;
-      const bw=W/klines.length; const y=v=>H-((v-mn)/(mx-mn))*H;
-      klines.forEach((k,i)=>{ const x=i*bw+bw/2; ctx.strokeStyle=k.c>=k.o?'#0ecb81':'#f6465d'; ctx.beginPath(); ctx.moveTo(x,y(k.h)); ctx.lineTo(x,y(k.l)); ctx.stroke(); ctx.fillStyle=ctx.strokeStyle; const top=Math.min(y(k.o),y(k.c)), h=Math.max(4,Math.abs(y(k.c)-y(k.o))); ctx.fillRect(x-bw*0.3, top, bw*0.6, h); });
+      const vis=klines.slice(-zoomLevel);
+      const offset=klines.length-vis.length;
+      let mn=Math.min(...vis.map(k=>k.l)), mx=Math.max(...vis.map(k=>k.h));
+      trades.forEach(t=>{ mn=Math.min(mn,t.stop); mx=Math.max(mx,t.take); });
+      let pad=(mx-mn)*0.1||1; mn-=pad; mx+=pad;
+      const bw=W/vis.length; const y=v=>H-((v-mn)/(mx-mn))*H;
+      vis.forEach((k,i)=>{
+        const x=i*bw+bw/2;
+        ctx.strokeStyle=k.c>=k.o?'#0ecb81':'#f6465d'; ctx.beginPath(); ctx.moveTo(x,y(k.h)); ctx.lineTo(x,y(k.l)); ctx.stroke();
+        ctx.fillStyle=ctx.strokeStyle; const top=Math.min(y(k.o),y(k.c)), h=Math.max(4,Math.abs(y(k.c)-y(k.o)));
+        ctx.fillRect(x-bw*0.3, top, bw*0.6, h);
+        if(selectedCandle===i+offset){ ctx.strokeStyle='#f0b90b'; ctx.lineWidth=3; ctx.strokeRect(x-bw*0.45, y(k.h)-6, bw*0.9, y(k.l)-y(k.h)+12); ctx.lineWidth=1; }
+      });
       const cores={9:'#2962ff',21:'#ff9800',50:'#e040fb'};
-      [9,21,50].forEach(p=>{ if(!masAtivas[p]) return; const ma=calcMA(klines,p); ctx.strokeStyle=cores[p]; ctx.lineWidth=3; ctx.beginPath(); let started=false; ma.forEach((v,i)=>{ if(v===null) return; const x=i*bw+bw/2; const yy=y(v); if(!started){ctx.moveTo(x,yy); started=true;} else ctx.lineTo(x,yy); }); ctx.stroke(); ctx.lineWidth=1; });
-      trades.forEach(t=>{ if(t.intervalo!==intervalo) return; let idx=klines.findIndex(k=>Math.abs(k.t-t.timestamp)<60000); if(idx<0) idx=klines.length-1; const x=idx*bw+bw/2; const yy=y(t.entrada); ctx.fillStyle=t.sinal==='COMPRA'?'#0ecb81':'#f6465d'; ctx.beginPath(); ctx.moveTo(x,yy-18); ctx.lineTo(x-12,yy-38); ctx.lineTo(x+12,yy-38); ctx.closePath(); ctx.fill(); ctx.fillStyle='#fff'; ctx.font='bold 20px Arial'; ctx.textAlign='center'; ctx.fillText(t.sinal==='COMPRA'?'▲':'▼', x, yy-22); });
+      [9,21,50].forEach(p=>{
+        if(!masAtivas[p]) return;
+        const maFull=calcMA(klines,p); const ma=maFull.slice(-zoomLevel);
+        ctx.strokeStyle=cores[p]; ctx.lineWidth=3; ctx.beginPath(); let started=false;
+        ma.forEach((v,i)=>{ if(v===null) return; const x=i*bw+bw/2; const yy=y(v); if(!started){ctx.moveTo(x,yy); started=true;} else ctx.lineTo(x,yy); }); ctx.stroke(); ctx.lineWidth=1;
+      });
+      trades.forEach(t=>{
+        let idx=klines.findIndex(k=>Math.abs(k.t-t.timestamp)<60000);
+        if(idx<0) idx=klines.length-1;
+        const visIdx=idx-offset; if(visIdx<0||visIdx>=vis.length) return;
+        const x=visIdx*bw+bw/2;
+        ctx.strokeStyle='#f6465d'; ctx.setLineDash([8,6]); ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(x-bw*0.4, y(t.stop)); ctx.lineTo(x+bw*0.4, y(t.stop)); ctx.stroke();
+        ctx.fillStyle='#f6465d'; ctx.font='bold 16px Arial'; ctx.fillText('STOP $'+t.stop.toLocaleString(), x+bw*0.5, y(t.stop)+5);
+        ctx.strokeStyle='#0ecb81'; ctx.beginPath(); ctx.moveTo(x-bw*0.4, y(t.take)); ctx.lineTo(x+bw*0.4, y(t.take)); ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth=1;
+        ctx.fillStyle='#0ecb81'; ctx.fillText('TAKE $'+t.take.toLocaleString(), x+bw*0.5, y(t.take)+5);
+        ctx.fillStyle=t.sinal==='COMPRA'?'#0ecb81':'#f6465d'; ctx.beginPath(); ctx.moveTo(x,y(t.entrada)-18); ctx.lineTo(x-12,y(t.entrada)-38); ctx.lineTo(x+12,y(t.entrada)-38); ctx.closePath(); ctx.fill();
+        ctx.fillStyle='#fff'; ctx.font='bold 20px Arial'; ctx.textAlign='center'; ctx.fillText(t.sinal==='COMPRA'?'▲':'▼', x, y(t.entrada)-22);
+        if(t.resultado.includes('LOSS')){ ctx.fillStyle='#f6465d'; ctx.font='bold 22px Arial'; ctx.fillText('✕ ESTOPADO', x, y(t.stop)-12); }
+        else if(t.resultado.includes('WIN')){ ctx.fillStyle='#0ecb81'; ctx.font='bold 22px Arial'; ctx.fillText('✓ TAKE', x, y(t.take)-12); }
+      });
+      c._vis=vis; c._offset=offset; c._bw=bw;
     }
     function drawRSI(rsiHist){
       const c=document.getElementById('rsiChart'); const ctx=c.getContext('2d');
       const W=c.width=c.clientWidth*2, H=c.height=120*2; ctx.clearRect(0,0,W,H);
       if(!rsiHist || !rsiHist.length) return;
+      const vis=rsiHist.slice(-zoomLevel);
       const y=v=>H-((v-0)/100)*H;
       ctx.fillStyle='rgba(14,203,129,0.08)'; ctx.fillRect(0,y(cfgAtual.rsi_compra),W,H-y(cfgAtual.rsi_compra));
       ctx.fillStyle='rgba(246,70,93,0.08)'; ctx.fillRect(0,0,W,y(cfgAtual.rsi_venda));
@@ -316,8 +340,8 @@ def index():
       ctx.fillStyle='#0ecb81'; ctx.font='bold 18px Arial'; ctx.fillText('COMPRA '+cfgAtual.rsi_compra, 10, y(cfgAtual.rsi_compra)-6);
       ctx.fillStyle='#f6465d'; ctx.fillText('VENDA '+cfgAtual.rsi_venda, 10, y(cfgAtual.rsi_venda)+22);
       ctx.strokeStyle='#e040fb'; ctx.lineWidth=3; ctx.beginPath();
-      rsiHist.forEach((v,i)=>{ const x=i/(rsiHist.length-1)*W; const yy=y(v); if(i===0) ctx.moveTo(x,yy); else ctx.lineTo(x,yy); }); ctx.stroke(); ctx.lineWidth=1;
-      const last=rsiHist[rsiHist.length-1]; ctx.fillStyle='#e040fb'; ctx.beginPath(); ctx.arc(W-4, y(last), 8, 0, Math.PI*2); ctx.fill();
+      vis.forEach((v,i)=>{ const x=i/(vis.length-1)*W; const yy=y(v); if(i===0) ctx.moveTo(x,yy); else ctx.lineTo(x,yy); }); ctx.stroke(); ctx.lineWidth=1;
+      const last=vis[vis.length-1]; ctx.fillStyle='#e040fb'; ctx.beginPath(); ctx.arc(W-4, y(last), 8, 0, Math.PI*2); ctx.fill();
       ctx.fillStyle='#fff'; ctx.font='bold 22px Arial'; ctx.fillText('RSI '+last.toFixed(1), W-140, 28);
     }
     function drawEquity(curva){
@@ -329,56 +353,88 @@ def index():
       curva.forEach((p,i)=>{ const x=i/(curva.length-1)*W; const y=H-((p.capital-mn)/(mx-mn))*H; if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); }); ctx.stroke();
       ctx.fillStyle='#f0b90b'; ctx.font='bold 22px Arial'; ctx.fillText('Capital: $'+curva[curva.length-1].capital.toFixed(2), 16, 32);
     }
+    function showCandleDetail(idx){
+      if(!lastData || !lastData.klines[idx]) return;
+      const k=lastData.klines[idx];
+      const ma9=calcMA(lastData.klines,9)[idx]; const ma21=calcMA(lastData.klines,21)[idx]; const ma50=calcMA(lastData.klines,50)[idx];
+      const rsi=calcRSIForIndex(lastData.klines, idx);
+      const data=new Date(k.t).toLocaleString('pt-BR');
+      const dist9=ma9?((k.c-ma9)/ma9*100).toFixed(2):'--';
+      const dist21=ma21?((k.c-ma21)/ma21*100).toFixed(2):'--';
+      const trades=lastData.historico.filter(t=>Math.abs(t.timestamp-k.t)<60000 || Math.abs(t.timestamp-(k.t+60000))<60000);
+      const tradesHtml=trades.length?trades.map(t=>`<div style='border:1px solid #333;border-radius:8px;padding:8px;margin-top:6px'>${t.sinal} • ${t.strat} • Entrada $${t.entrada.toLocaleString()} • Stop $${t.stop.toLocaleString()} • Take $${t.take.toLocaleString()} • <b style='color:${t.lucro>=0?'#0ecb81':'#f6465d'}'>Lucro $${t.lucro}</b> • ${t.resultado}<br><small style='opacity:.7'>${t.motivo}</small></div>`).join(''):'<div style="opacity:.6">Nenhum trade nesse candle.</div>';
+      let veredito='';
+      if(rsi < cfgAtual.rsi_compra) veredito+='🟢 RSI mandava COMPRA<br>';
+      else if(rsi > cfgAtual.rsi_venda) veredito+='🔴 RSI mandava VENDA<br>';
+      else veredito+='⚪ RSI aguardando<br>';
+      if(Math.abs(parseFloat(dist9))<=cfgAtual.ma9_toque_pct) veredito+=`🟢 MA9 tocou (${dist9}%) - mandava ${parseFloat(dist9)>=0?'COMPRA':'VENDA'}<br>`;
+      else veredito+=`⚪ MA9 longe (${dist9}%)<br>`;
+      if(Math.abs(parseFloat(dist21))<=cfgAtual.ma21_toque_pct) veredito+=`🟢 MA21 tocou (${dist21}%) - mandava ${parseFloat(dist21)>=0?'COMPRA':'VENDA'}<br>`;
+      else veredito+=`⚪ MA21 longe (${dist21}%)<br>`;
+      const el=document.getElementById('candle-detail');
+      el.style.display='block';
+      el.innerHTML=`<div style='display:flex;justify-content:space-between'><b>🕯️ Candle ${data} (${intervalo})</b><span style='cursor:pointer' onclick="document.getElementById('candle-detail').style.display='none'">✕ Fechar</span></div>
+      <div style='display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;font-size:13px'>
+        <div>Abertura: <b>$${k.o.toLocaleString()}</b></div><div>Fechamento: <b>$${k.c.toLocaleString()}</b></div>
+        <div>Máxima: <b style='color:#0ecb81'>$${k.h.toLocaleString()}</b></div><div>Mínima: <b style='color:#f6465d'>$${k.l.toLocaleString()}</b></div>
+        <div>RSI nesse candle: <b style='color:#e040fb'>${rsi.toFixed(1)}</b></div><div>Variação: <b style='color:${k.c>=k.o?'#0ecb81':'#f6465d'}'>${(((k.c-k.o)/k.o)*100).toFixed(2)}%</b></div>
+        <div>MA 9: <b style='color:#2962ff'>$${ma9?ma9.toLocaleString(undefined,{maximumFractionDigits:2}):'--'}</b> (${dist9}%)</div><div>MA 21: <b style='color:#ff9800'>$${ma21?ma21.toLocaleString(undefined,{maximumFractionDigits:2}):'--'}</b> (${dist21}%)</div>
+        <div>MA 50: <b style='color:#e040fb'>$${ma50?ma50.toLocaleString(undefined,{maximumFractionDigits:2}):'--'}</b></div><div>Preço acima da MA9? <b>${k.c>ma9?'SIM ✅':'NÃO'}</b></div>
+      </div>
+      <div style='margin-top:10px;background:#1e2329;border-radius:8px;padding:10px;font-size:13px'><b>O que suas estratégias diziam nesse candle:</b><br>${veredito}</div>
+      <div style='margin-top:8px'><b>Trades nesse candle:</b>${tradesHtml}</div>`;
+      el.scrollIntoView({behavior:'smooth', block:'nearest'});
+    }
+    document.getElementById('chart').addEventListener('click', function(e){
+      const c=this; if(!c._vis) return;
+      const rect=c.getBoundingClientRect(); const x=(e.clientX-rect.left)/rect.width*c.width;
+      const idx=Math.floor(x / c._bw); const realIdx=c._offset+idx;
+      selectedCandle=realIdx; showCandleDetail(realIdx); load();
+    });
     function renderComparativo(comp){
-      const el=document.getElementById('comparativo');
-      const rec=document.getElementById('recomendacao');
+      const el=document.getElementById('comparativo'); const rec=document.getElementById('recomendacao');
       if(!comp || !comp.lista.length){
-        el.innerHTML=`<div style='grid-column:1/-1;text-align:center;opacity:.6;padding:10px'>Nenhuma operação ainda. Liga as 2 estratégias e deixa rodar!</div>`;
-        rec.innerText='⏳ Aguardando 2+ operações pra comparar...';
-        return;
+        el.innerHTML=`<div style='grid-column:1/-1;text-align:center;opacity:.6;padding:10px'>Nenhuma operação nesse período. Liga as estratégias e espera!</div>`;
+        rec.innerText='⏳ Aguardando operações no período '+comp.filtro+'...'; return;
       }
-      // Garante as 3 colunas mesmo se alguma ainda não operou
-      const nomes=['RSI','MA9','RSI+MA9'];
-      const icons={'RSI':'📊 RSI','MA9':'📈 MA 9','RSI+MA9':'🤝 RSI+MA9'};
-      el.innerHTML = nomes.map(n=>{
+      let mostrar=comp.lista.map(x=>x.nome);
+      ['RSI','MA9','MA21'].forEach(n=>{ if(!mostrar.includes(n)) mostrar.push(n); });
+      el.innerHTML=mostrar.map(n=>{
         const g=comp.lista.find(x=>x.nome===n) || {nome:n, ops:0, wins:0, losses:0, lucro:0, win_rate:0};
-        const isVenc = comp.melhor===n;
-        return `<div class='comp-card ${isVenc?'vencedora':''}">${isVenc?'<div class="crown">👑 MELHOR</div>':''}<div style='font-weight:800;font-size:16px'>${icons[n]}</div><div style='font-size:28px;font-weight:800;color:${g.lucro>=0?'#0ecb81':'#f6465d'}'>$${g.lucro.toFixed(2)}</div><div style='font-size:12px;opacity:.8'>${g.ops} ops • ${g.wins}W - ${g.losses}L</div><div style='font-size:12px'>Win Rate: <b>${g.win_rate}%</b></div><div style='font-size:11px;opacity:.6'>Lucro líquido</div></div>`;
+        const isVenc=comp.melhor===n;
+        return `<div class='comp-card ${isVenc?'vencedora':''}">${isVenc?'<div class="crown">👑 MELHOR</div>':''}<div style='font-weight:800'>${n}</div><div style='font-size:26px;font-weight:800;color:${g.lucro>=0?'#0ecb81':'#f6465d'}'>$${g.lucro.toFixed(2)}</div><div style='font-size:12px;opacity:.8'>${g.ops} ops • ${g.wins}W - ${g.losses}L</div><div style='font-size:12px'>Win Rate: <b>${g.win_rate}%</b></div></div>`;
       }).join('');
       if(comp.melhor){
         const g=comp.lista.find(x=>x.nome===comp.melhor);
-        rec.innerHTML = `🏆 AMANHÃ USE: <span style='color:#f0b90b'>${icons[comp.melhor]}</span> — Lucro $${g.lucro.toFixed(2)} em ${g.ops} ops (Win Rate ${g.win_rate}%)`;
-        rec.style.color='#fff';
-      } else {
-        rec.innerText='⏳ Operando pouco ainda... deixa fazer pelo menos 2 operações em cada estratégia pra comparar direito.';
-      }
+        rec.innerHTML=`🏆 NO PERÍODO ${comp.filtro==='all'?'TOTAL':comp.filtro.toUpperCase()} USE: <span style='color:#f0b90b'>${comp.melhor}</span> — Lucro $${g.lucro.toFixed(2)} em ${g.ops} ops (Win Rate ${g.win_rate}%)`;
+      } else { rec.innerText='⏳ Sem operações suficientes...'; }
     }
     async function load(){
       try{
-        const r=await fetch('/api/dados?intervalo='+intervalo); const d=await r.json();
-        cfgAtual=d.config;
+        const r=await fetch('/api/dados?intervalo='+intervalo+'&filtro='+filtroAtual); const d=await r.json();
+        lastData=d; cfgAtual=d.config;
         document.getElementById('status').innerText=d.status;
         document.getElementById('preco').innerText='$'+d.preco.toLocaleString('en-US',{minimumFractionDigits:2});
         document.getElementById('rsi-line').innerHTML=`RSI: <b style='color:#e040fb'>${d.rsi}</b> ${d.sinal_rsi?`<b>• ${d.sinal_rsi}</b>`:'• Aguardando'} | <span style='opacity:.7'>${d.motivo_rsi}</span>`;
-        document.getElementById('ma-line').innerHTML=`MA 9: <b style='color:#2962ff'>$${d.ma9.toLocaleString()}</b> | Distância: <b>${d.dist_ma}%</b> ${d.sinal_ma?`<b>• ${d.sinal_ma}</b>`:'• Aguardando'} | <span style='opacity:.7'>${d.motivo_ma}</span>`;
-        document.getElementById('status-rsi').innerHTML = d.config.rsi_ativo ? `🟢 ATIVA • ${d.motivo_rsi}` : `⚪ DESATIVADA`;
-        document.getElementById('status-ma9').innerHTML = d.config.ma9_ativo ? `🟢 ATIVA • ${d.motivo_ma}` : `⚪ DESATIVADA - Liga pra testar`;
+        document.getElementById('ma-line').innerHTML=`MA 9: <b style='color:#2962ff'>$${d.ma9.toLocaleString()}</b> (${d.dist_ma9}%) ${d.sinal_ma9?`• ${d.sinal_ma9}`:''} | MA 21: <b style='color:#ff9800'>$${d.ma21.toLocaleString()}</b> (${d.dist_ma21}%) ${d.sinal_ma21?`• ${d.sinal_ma21}`:''}`;
+        document.getElementById('status-rsi').innerHTML=d.config.rsi_ativo?`🟢 ATIVA • ${d.motivo_rsi}`:`⚪ DESATIVADA`;
+        document.getElementById('status-ma9').innerHTML=d.config.ma9_ativo?`🟢 ATIVA • ${d.motivo_ma9}`:`⚪ DESATIVADA`;
+        document.getElementById('status-ma21').innerHTML=d.config.ma21_ativo?`🟢 ATIVA • ${d.motivo_ma21}`:`⚪ DESATIVADA - Liga pra testar`;
         document.getElementById('capital').innerText='$'+d.capital.toFixed(2);
         const lc=document.getElementById('lucro'); lc.innerText='$'+d.lucro.toFixed(2); lc.style.color=d.lucro>=0?'#0ecb81':'#f6465d';
-        document.getElementById('wr').innerText=d.win_rate+'%';
-        document.getElementById('wl').innerText=d.wins+'W - '+d.losses+'L';
-        document.getElementById('total').innerText=d.total;
-        document.getElementById('taxa').innerText='Taxas: $'+d.taxa.toFixed(2);
+        document.getElementById('wr').innerText=d.win_rate+'%'; document.getElementById('wl').innerText=d.wins+'W - '+d.losses+'L'; document.getElementById('total').innerText=d.total; document.getElementById('taxa').innerText='Taxas: $'+d.taxa.toFixed(2);
         renderComparativo(d.comparativo);
         if(!window.cfgLoaded){
-          rsiAtivo=d.config.rsi_ativo; ma9Ativo=d.config.ma9_ativo;
+          rsiAtivo=d.config.rsi_ativo; ma9Ativo=d.config.ma9_ativo; ma21Ativo=d.config.ma21_ativo;
           document.getElementById('toggle-rsi').classList.toggle('on', rsiAtivo); document.getElementById('card-rsi').classList.toggle('on', rsiAtivo);
           document.getElementById('toggle-ma9').classList.toggle('on', ma9Ativo); document.getElementById('card-ma9').classList.toggle('on', ma9Ativo);
+          document.getElementById('toggle-ma21').classList.toggle('on', ma21Ativo); document.getElementById('card-ma21').classList.toggle('on', ma21Ativo);
           document.getElementById('rsi_compra').value=d.config.rsi_compra; document.getElementById('rsi_venda').value=d.config.rsi_venda; document.getElementById('rsi_take').value=d.config.rsi_take; document.getElementById('rsi_stop').value=d.config.rsi_stop;
-          document.getElementById('ma_toque_pct').value=d.config.ma_toque_pct; document.getElementById('ma_take').value=d.config.ma_take; document.getElementById('ma_stop').value=d.config.ma_stop; document.getElementById('valor_trade').value=d.config.valor_trade;
+          document.getElementById('ma9_toque_pct').value=d.config.ma9_toque_pct; document.getElementById('ma9_take').value=d.config.ma9_take; document.getElementById('ma9_stop').value=d.config.ma9_stop; document.getElementById('valor_trade').value=d.config.valor_trade;
+          document.getElementById('ma21_toque_pct').value=d.config.ma21_toque_pct; document.getElementById('ma21_take').value=d.config.ma21_take; document.getElementById('ma21_stop').value=d.config.ma21_stop;
           window.cfgLoaded=true;
         }
-        document.getElementById('hist').innerHTML=d.historico.length?d.historico.map(h=>`<tr><td>${h.hora}</td><td><b>${h.strat||''}</b></td><td>${h.sinal}</td><td style='font-size:11px'>${h.motivo||''}</td><td>$${h.entrada.toLocaleString()}</td><td>$${h.saida.toLocaleString()}</td><td style='color:${h.lucro>=0?'#0ecb81':'#f6465d'};font-weight:bold'>$${h.lucro.toFixed(2)}</td><td style='color:${h.resultado.includes('WIN')?'#0ecb81':'#f6465d'};font-weight:bold'>${h.resultado}</td><td>$${h.capital.toFixed(2)}</td></tr>`).join(''):`<tr><td colspan='9' style='text-align:center;padding:20px'>⏳ Aguardando sinal...</td></tr>`;
+        document.getElementById('hist').innerHTML=d.historico.length?d.historico.map(h=>`<tr><td>${h.hora}</td><td><b>${h.strat||''}</b></td><td>${h.sinal}</td><td style='font-size:11px'>${h.motivo||''}</td><td>$${h.entrada.toLocaleString()}</td><td>$${h.saida.toLocaleString()}</td><td style='color:#f6465d'>$${h.stop.toLocaleString()}</td><td style='color:#0ecb81'>$${h.take.toLocaleString()}</td><td style='color:${h.lucro>=0?'#0ecb81':'#f6465d'};font-weight:bold'>$${h.lucro.toFixed(2)}</td><td style='color:${h.resultado.includes('WIN')?'#0ecb81':'#f6465d'};font-weight:bold'>${h.resultado}</td></tr>`).join(''):`<tr><td colspan='10' style='text-align:center;padding:20px'>⏳ Aguardando...</td></tr>`;
         drawCandles(d.klines, d.historico);
         drawRSI(d.rsi_hist);
         drawEquity(d.curva);

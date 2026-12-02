@@ -1,18 +1,23 @@
-import os, time, requests
+import os, time, requests, hmac, hashlib
 from flask import Flask, jsonify, request
 from datetime import datetime
+from urllib.parse import urlencode
 
 app = Flask(__name__)
-BASE_PUBLIC = "https://data-api.binance.vision"
 
-CORES = {"RSI": "#e040fb", "MA9": "#2962ff", "MA21": "#ff9800", "RSI+MA9": "#f0b90b", "RSI+MA21": "#00e5ff", "MA9+MA21": "#00c853", "RSI+MA9+MA21": "#ff1744"}
+# ===== TESTNET DE VERDADE =====
+BASE_PUBLIC = "https://data-api.binance.vision"
+BASE_TESTNET = "https://testnet.binance.vision"
+API_KEY = os.environ.get("BINANCE_API_KEY", "")
+SECRET_KEY = os.environ.get("BINANCE_SECRET_KEY", "")
+MODO = os.environ.get("MODO_REAL", "TESTNET")
+USAR_TESTNET = bool(API_KEY and SECRET_KEY)
+
+CORES = {"RSI": "#e040fb", "MA9": "#2962ff", "MA21": "#ff9800"}
 
 config = {
     "intervalo": "1m",
-    # VALOR POR ESTRATÉGIA - você escolhe cada um
-    "valor_rsi": 10.0,
-    "valor_ma9": 10.0,
-    "valor_ma21": 10.0,
+    "valor_rsi": 10.0, "valor_ma9": 10.0, "valor_ma21": 10.0,
     "rsi_ativo": True, "rsi_compra": 40, "rsi_venda": 60, "rsi_take": 1.5, "rsi_stop": 2.0,
     "ma9_ativo": True, "ma9_toque_pct": 0.15, "ma9_take": 1.0, "ma9_stop": 1.0,
     "ma21_ativo": False, "ma21_toque_pct": 0.15, "ma21_take": 1.0, "ma21_stop": 1.0,
@@ -24,10 +29,68 @@ curva_capital = [{"hora": datetime.now().strftime("%H:%M:%S"), "capital": 100.0}
 status_binance = "Conectando..."; preco_btc_atual = 59520.0; rsi_atual = 50.0
 ma9_atual = 0.0; ma21_atual = 0.0; dist_ma9 = 0.0; dist_ma21 = 0.0; rsi_hist = []
 klines_cache = {}
-
-# V7.12 - 1 posição por estratégia, simultâneas
-# {"RSI": {...}, "MA9": {...}, "MA21": {...}}
 posicoes_abertas = {}
+saldo_testnet = {"USDT": 0.0, "BTC": 0.0, "erro": ""}
+ultima_ordem_testnet = "Nenhuma ordem ainda"
+modo_testnet_status = "SIMULAÇÃO - Sem chave" if not USAR_TESTNET else "TESTNET CONECTADO"
+
+def assinar(params):
+    qs = urlencode(params)
+    sig = hmac.new(SECRET_KEY.encode(), qs.encode(), hashlib.sha256).hexdigest()
+    params["signature"] = sig
+    return params
+
+def testnet_request(method, path, params=None, signed=False):
+    if not USAR_TESTNET: return None
+    try:
+        url = BASE_TESTNET + path
+        headers = {"X-MBX-APIKEY": API_KEY}
+        if signed:
+            params = params or {}
+            params["timestamp"] = int(time.time()*1000)
+            params = assinar(params)
+        if method == "GET":
+            r = requests.get(url, params=params, headers=headers, timeout=8)
+        elif method == "POST":
+            r = requests.post(url, params=params, headers=headers, timeout=8)
+        elif method == "DELETE":
+            r = requests.delete(url, params=params, headers=headers, timeout=8)
+        else: return None
+        return r.json()
+    except Exception as e:
+        return {"erro": str(e)}
+
+def atualizar_saldo_testnet():
+    global saldo_testnet, modo_testnet_status
+    if not USAR_TESTNET:
+        modo_testnet_status = "⚠️ SIMULAÇÃO - Chave não encontrada no Render"
+        return
+    res = testnet_request("GET", "/api/v3/account", {}, True)
+    if res and isinstance(res, dict) and "balances" in res:
+        for b in res["balances"]:
+            if b["asset"] == "USDT": saldo_testnet["USDT"] = float(b["free"])
+            if b["asset"] == "BTC": saldo_testnet["BTC"] = float(b["free"])
+        saldo_testnet["erro"] = ""
+        modo_testnet_status = f"🟢 TESTNET REAL - USDT ${saldo_testnet['USDT']:.2f} • BTC {saldo_testnet['BTC']:.6f}"
+    else:
+        saldo_testnet["erro"] = str(res)[:100] if res else "Sem resposta"
+        modo_testnet_status = f"🟡 TESTNET - Erro saldo: {saldo_testnet['erro']}"
+
+def enviar_ordem_testnet(sinal, valor_usd):
+    global ultima_ordem_testnet
+    if not USAR_TESTNET:
+        ultima_ordem_testnet = "Simulação - sem chave"
+        return {"simulado": True}
+    qty = round(valor_usd / preco_btc_atual, 6)
+    if qty < 0.0001: qty = 0.0001
+    side = "BUY" if sinal == "COMPRA" else "SELL"
+    res = testnet_request("POST", "/api/v3/order", {"symbol": "BTCUSDT", "side": side, "type": "MARKET", "quantity": qty}, True)
+    if res and "orderId" in res:
+        ultima_ordem_testnet = f"✅ {side} {qty} BTC - OrderId {res['orderId']} - TESTNET"
+        return res
+    else:
+        ultima_ordem_testnet = f"❌ Falhou ordem: {str(res)[:120]}"
+        return res
 
 def calc_ma(closes, periodo):
     if len(closes) < periodo: return 0
@@ -55,7 +118,8 @@ def pegar_dados():
     try:
         r = requests.get(BASE_PUBLIC + "/api/v3/ticker/price?symbol=BTCUSDT", timeout=5).json()
         if 'price' in r:
-            preco_btc_atual = float(r['price']); status_binance = "🟢 CONECTADO - Binance Real • Simultâneo • 2s"
+            preco_btc_atual = float(r['price'])
+            status_binance = "🟢 CONECTADO - Binance Real • Testnet • 2s" if USAR_TESTNET else "🟡 SIMULAÇÃO - Sem chave Testnet"
         for iv in ["1m","5m","15m","1h"]:
             dados = pegar_dados_intervalo(iv)
             if dados: klines_cache[iv] = dados
@@ -114,6 +178,10 @@ def fechar_posicao(strat_nome, motivo_saida, preco_saida):
     ganhou = lucro_trade > 0
     if ganhou: wins += 1; res = "WIN ✅"
     else: losses += 1; res = "LOSS ❌"
+    if USAR_TESTNET:
+        sinal_fecha = "VENDA" if p["sinal"] == "COMPRA" else "COMPRA"
+        enviar_ordem_testnet(sinal_fecha, valor)
+        atualizar_saldo_testnet()
     ts_ms = int(time.time()*1000)
     comparativo_trades.append({"strat": strat_nome, "lucro": round(lucro_trade,2), "win": ganhou, "timestamp": ts_ms})
     historico.append({"hora": datetime.now().strftime("%H:%M:%S"), "sinal": p["sinal"], "strat": strat_nome, "cor": CORES.get(strat_nome, "#fff"), "rsi": round(rsi_atual,1), "ma9": round(ma9_atual,2), "ma21": round(ma21_atual,2), "motivo": p["motivo"] + f" • Saiu: {motivo_saida}", "entrada": round(entrada,2), "saida": round(preco_saida,2), "stop": round(p["stop"],2), "take": round(p["take"],2), "lucro": round(lucro_trade,2), "resultado": res, "capital": round(capital,2), "timestamp": ts_ms, "intervalo": config["intervalo"], "valor": valor})
@@ -122,20 +190,24 @@ def fechar_posicao(strat_nome, motivo_saida, preco_saida):
     if len(curva_capital) > 50: del curva_capital[0]
 
 def abrir_posicao(strat_nome, sinal, motivo, take_pct, stop_pct, valor):
-    global posicoes_abertas
-    if strat_nome in posicoes_abertas: return  # Já tem uma dessa estratégia aberta, não abre outra
+    if strat_nome in posicoes_abertas: return
     entrada = preco_btc_atual
     if sinal == "COMPRA":
         stop = entrada * (1-stop_pct); take = entrada * (1+take_pct)
     else:
         stop = entrada * (1+stop_pct); take = entrada * (1-take_pct)
+    if USAR_TESTNET:
+        enviar_ordem_testnet(sinal, valor)
+        atualizar_saldo_testnet()
     posicoes_abertas[strat_nome] = {"sinal": sinal, "strat": strat_nome, "entrada": entrada, "stop": stop, "take": take, "valor": valor, "timestamp": int(time.time()*1000), "motivo": motivo}
 
 def rodar_bot():
+    contador = 0
     while True:
         try:
             pegar_dados()
-            # 1. VERIFICA FECHAMENTO de cada posição aberta - Independente!
+            contador += 1
+            if contador % 15 == 0: atualizar_saldo_testnet()
             for strat_nome in list(posicoes_abertas.keys()):
                 p = posicoes_abertas[strat_nome]
                 preco = preco_btc_atual
@@ -145,7 +217,6 @@ def rodar_bot():
                 else:
                     if preco <= p["take"]: fechar_posicao(strat_nome, f"🎯 BATEU TAKE ${preco:,.2f}", preco)
                     elif preco >= p["stop"]: fechar_posicao(strat_nome, f"🛑 BATEU STOP ${preco:,.2f}", preco)
-            # 2. PROCURA NOVAS ENTRADAS - Cada estratégia separada, não trava a outra
             sr, mr = checar_rsi()
             if sr and "RSI" not in posicoes_abertas:
                 abrir_posicao("RSI", sr, mr, config["rsi_take"]/100, config["rsi_stop"]/100, config["valor_rsi"])
@@ -169,21 +240,33 @@ def api_dados():
     total = wins + losses; wr = (wins/total*100) if total>0 else 0
     sr, mr = checar_rsi(); s9, m9 = checar_ma(ma9_atual, dist_ma9, config["ma9_ativo"], config["ma9_toque_pct"], "MA9"); s21, m21 = checar_ma(ma21_atual, dist_ma21, config["ma21_ativo"], config["ma21_toque_pct"], "MA21")
     comp = calcular_comparativo(filtro)
-    # Posições ao vivo - lista
     posicoes_live = []
     for nome, p in posicoes_abertas.items():
         if p["sinal"] == "COMPRA":
             pnl_pct = (preco_btc_atual - p["entrada"]) / p["entrada"] * 100
             dist_take = (p["take"] - preco_btc_atual) / preco_btc_atual * 100
             dist_stop = (preco_btc_atual - p["stop"]) / preco_btc_atual * 100
+            range_total = p["take"] - p["stop"]
+            pos_barra = ((preco_btc_atual - p["stop"]) / range_total * 100) if range_total>0 else 50
+            progresso = pos_barra
+            # % do BTC desde a entrada - para COMPRA é igual ao PnL %
+            btc_pct_live = (preco_btc_atual - p["entrada"]) / p["entrada"] * 100
         else:
             pnl_pct = (p["entrada"] - preco_btc_atual) / p["entrada"] * 100
             dist_take = (preco_btc_atual - p["take"]) / preco_btc_atual * 100
             dist_stop = (p["stop"] - preco_btc_atual) / preco_btc_atual * 100
+            range_total = p["stop"] - p["take"]
+            pos_barra = ((p["stop"] - preco_btc_atual) / range_total * 100) if range_total>0 else 50
+            progresso = pos_barra
+            # % do BTC desde a entrada - para VENDA inverte: se BTC cai, % negativa mas você ganha
+            btc_pct_live = (preco_btc_atual - p["entrada"]) / p["entrada"] * 100
         pnl_valor = p["valor"] * pnl_pct / 100
         tempo_aberta = int(time.time() - p["timestamp"]/1000)
-        posicoes_live.append({"sinal": p["sinal"], "strat": nome, "cor": CORES.get(nome, "#fff"), "entrada": round(p["entrada"],2), "preco_atual": round(preco_btc_atual,2), "stop": round(p["stop"],2), "take": round(p["take"],2), "pnl_pct": round(pnl_pct,3), "pnl_valor": round(pnl_valor,2), "dist_take": round(dist_take,3), "dist_stop": round(dist_stop,3), "tempo_seg": tempo_aberta, "motivo": p["motivo"], "valor": p["valor"]})
-    return jsonify({"preco": preco_btc_atual, "rsi": round(rsi_atual,1), "rsi_hist": [round(x,1) for x in rsi_hist], "ma9": round(ma9_atual,2), "ma21": round(ma21_atual,2), "dist_ma9": round(dist_ma9,2), "dist_ma21": round(dist_ma21,2), "sinal_rsi": sr, "motivo_rsi": mr, "sinal_ma9": s9, "motivo_ma9": m9, "sinal_ma21": s21, "motivo_ma21": m21, "capital": round(capital,2), "lucro": round(lucro_total,2), "taxa": round(taxa_total,2), "wins": wins, "losses": losses, "total": total, "win_rate": round(wr,1), "status": status_binance, "historico": historico[::-1], "klines": klines_cache.get(config["intervalo"], []), "curva": curva_capital, "intervalo": config["intervalo"], "config": config, "comparativo": comp, "cores": CORES, "posicoes_abertas": posicoes_live})
+        if pnl_valor > 0.01: status_txt = f"🟢 GANHANDO +{pnl_pct:.3f}%"
+        elif pnl_valor < -0.01: status_txt = f"🔴 PERDENDO {pnl_pct:.3f}%"
+        else: status_txt = f"⚪ NO ZERO {pnl_pct:.3f}%"
+        posicoes_live.append({"sinal": p["sinal"], "strat": nome, "cor": CORES.get(nome, "#fff"), "entrada": round(p["entrada"],2), "preco_atual": round(preco_btc_atual,2), "stop": round(p["stop"],2), "take": round(p["take"],2), "pnl_pct": round(pnl_pct,3), "pnl_valor": round(pnl_valor,2), "dist_take": round(dist_take,3), "dist_stop": round(dist_stop,3), "tempo_seg": tempo_aberta, "motivo": p["motivo"], "valor": p["valor"], "pos_barra": round(max(0,min(100,progresso)),1), "status_txt": status_txt, "btc_pct_live": round(btc_pct_live,3)})
+    return jsonify({"preco": preco_btc_atual, "rsi": round(rsi_atual,1), "rsi_hist": [round(x,1) for x in rsi_hist], "ma9": round(ma9_atual,2), "ma21": round(ma21_atual,2), "dist_ma9": round(dist_ma9,2), "dist_ma21": round(dist_ma21,2), "sinal_rsi": sr, "motivo_rsi": mr, "sinal_ma9": s9, "motivo_ma9": m9, "sinal_ma21": s21, "motivo_ma21": m21, "capital": round(capital,2), "lucro": round(lucro_total,2), "taxa": round(taxa_total,2), "wins": wins, "losses": losses, "total": total, "win_rate": round(wr,1), "status": status_binance, "historico": historico[::-1], "klines": klines_cache.get(config["intervalo"], []), "curva": curva_capital, "intervalo": config["intervalo"], "config": config, "comparativo": comp, "cores": CORES, "posicoes_abertas": posicoes_live, "saldo_testnet": saldo_testnet, "modo_testnet": modo_testnet_status, "ultima_ordem": ultima_ordem_testnet, "usar_testnet": USAR_TESTNET})
 
 @app.route("/api/config", methods=["POST"])
 def salvar_config():
@@ -209,11 +292,12 @@ def fechar_manual():
 def index():
     return """
     <html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
-    <title>TradeBot V7.12 SIMULTÂNEO</title>
+    <title>TradeBot V7.14 TESTNET</title>
     <style>
       *{box-sizing:border-box} body{background:#0b0e11;color:#eaecef;font-family:Inter,Arial;padding:12px;margin:0}
       .top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
       .badge{background:#f0b90b;color:#000;padding:4px 10px;border-radius:20px;font-weight:bold;font-size:12px}
+      .badge-testnet{background:#0ecb81;color:#000;padding:4px 10px;border-radius:20px;font-weight:bold;font-size:12px}
       .card{background:#1e2329;border-radius:12px;padding:14px;margin:10px 0;overflow-x:auto}
       .big{font-size:30px;font-weight:800} .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
       .box{background:#2b3139;border-radius:10px;padding:12px;text-align:center}
@@ -237,8 +321,15 @@ def index():
       @keyframes blink{0%,100%{opacity:1}50%{opacity:0.2}}
       .pos-card{border:2px solid #f0b90b;border-radius:12px;padding:12px;margin:8px 0}
       .btn-fechar{width:100%;padding:10px;border:none;border-radius:10px;background:#f6465d;color:#fff;font-weight:800;cursor:pointer;margin-top:10px}
+      .barra-wrap{margin:12px 0}
+      .barra-top{display:flex;justify-content:space-between;font-size:12px;font-weight:bold;margin-bottom:6px}
+      .barra-bg{height:22px;border-radius:20px;background:#2b3139;position:relative;overflow:hidden;border:1px solid #444}
+      .barra-fill{height:100%;border-radius:20px;transition:width 0.5s}
+      .barra-marcador{position:absolute;top:-2px;width:4px;height:26px;background:#fff;border:2px solid #000;border-radius:4px;box-shadow:0 0 8px #fff}
+      .barra-labels{display:flex;justify-content:space-between;font-size:11px;opacity:.8;margin-top:4px}
     </style></head><body>
-    <div class='top'><h2 style='margin:0'>🤖 TradeBot <span class='badge'>V7.12 SIMULTÂNEO</span></h2><span id='status'>Conectando...</span></div>
+    <div class='top'><h2 style='margin:0'>🤖 TradeBot <span class='badge'>V7.14 TESTNET</span> <span class='badge-testnet' id='badge-testnet'>TESTNET</span></h2><span id='status'>Conectando...</span></div>
+    <div class='card' style='border:2px solid #0ecb81;background:#12261f'><div style='font-weight:800' id='modo-testnet'>Carregando saldo Testnet...</div><div style='font-size:12px;opacity:.8' id='ultima-ordem'>Nenhuma ordem ainda</div><div style='font-size:12px;opacity:.8' id='saldo-testnet'>Saldo: --</div></div>
 
     <div id='posicoes-area'></div>
 
@@ -256,10 +347,9 @@ def index():
       <div class='strat-card' style='border-color:#2962ff'><div style='display:flex;justify-content:space-between'><b style='color:#2962ff'>🔵 MA 9</b><div class='toggle on' id='toggle-ma9' onclick="toggleStrat('ma9')"></div></div><div class='cfg-grid' style='margin-top:10px'><div class='field'><label>💰 VALOR MA 9 ($)</label><input id='valor_ma9' type='number' step='1' value='10'></div><div class='field'><label>MA9 Toque %</label><input id='ma9_toque_pct' type='number' step='0.05' value='0.15'></div><div class='field'><label>MA9 Take %</label><input id='ma9_take' type='number' step='0.1' value='1.0'></div><div class='field'><label>MA9 Stop %</label><input id='ma9_stop' type='number' step='0.1' value='1.0'></div></div><div id='status-ma9' style='margin-top:8px;font-size:13px'>⏳</div></div>
       <div class='strat-card' style='border-color:#ff9800'><div style='display:flex;justify-content:space-between'><b style='color:#ff9800'>🟠 MA 21</b><div class='toggle' id='toggle-ma21' onclick="toggleStrat('ma21')"></div></div><div class='cfg-grid' style='margin-top:10px'><div class='field'><label>💰 VALOR MA 21 ($)</label><input id='valor_ma21' type='number' step='1' value='10'></div><div class='field'><label>MA21 Toque %</label><input id='ma21_toque_pct' type='number' step='0.05' value='0.15'></div><div class='field'><label>MA21 Take %</label><input id='ma21_take' type='number' step='0.1' value='1.0'></div><div class='field'><label>MA21 Stop %</label><input id='ma21_stop' type='number' step='0.1' value='1.0'></div></div><div id='status-ma21' style='margin-top:8px;font-size:13px'>⏳</div></div>
       <button class='btn-save' onclick="salvar()">💾 SALVAR TUDO</button><div id='msg' style='text-align:center;margin-top:8px;font-weight:bold'></div>
-      <div style='font-size:11px;opacity:.6;text-align:center;margin-top:6px'>Exemplo: RSI $10 + MA9 $5 + MA21 $20 = Se as 3 abrirem juntas, usa $35 no total.</div>
     </div>
 
-    <div class='card'><div style='opacity:.7;font-size:13px'>BTC/USDT • <span id='iv-label'>1m</span> • <span class='live-dot'></span> AO VIVO - 2s • Simultâneo</div><div class='big' id='preco'>$ --</div><div id='rsi-line'>RSI: --</div><div id='ma-line'>MA: --</div></div>
+    <div class='card'><div style='opacity:.7;font-size:13px'>BTC/USDT • <span id='iv-label'>1m</span> • <span class='live-dot'></span> AO VIVO - 2s • Testnet Real</div><div class='big' id='preco'>$ -- <span id='btc-pct-topo' style='font-size:18px'></span></div><div id='btc-oscila' style='font-size:13px;opacity:.8'>BTC ao vivo oscilando a cada 2s...</div><div id='rsi-line'>RSI: --</div><div id='ma-line'>MA: --</div></div>
     <div class='card'>
       <h3 style='margin:0 0 8px'>📈 Gráfico - Todas as posições abertas ao mesmo tempo</h3>
       <div class='toolbar'><span>Tempo:</span><button class='btn active' onclick="setIntervalo('1m',this)">1m</button><button class='btn' onclick="setIntervalo('5m',this)">5m</button><button class='btn' onclick="setIntervalo('15m',this)">15m</button><button class='btn' onclick="setIntervalo('1h',this)">1h</button><span>Zoom:</span><button class='zoom-btn' onclick="zoomOut()">➖</button><button class='zoom-btn' onclick="zoomIn()">➕</button><button class='zoom-btn' onclick="zoomReset()">🔄</button><span id='zoom-label'>60 candles</span></div>
@@ -268,7 +358,7 @@ def index():
       <div id='candle-detail' class='detail-box'></div>
       <h3 style='margin:14px 0 8px'>📉 RSI</h3><canvas id='rsiChart' height='120'></canvas>
     </div>
-    <div class='grid'><div class='box'><small>Capital</small><div class='big' id='capital'>$100</div></div><div class='box'><small>Lucro Total</small><div class='big' id='lucro'>$0</div></div><div class='box'><small>Win Rate</small><div class='big' id='wr'>0%</div><div id='wl'>0W - 0L</div></div><div class='box'><small>Fechadas</small><div class='big' id='total'>0</div><div id='taxa'>Taxas: $0</div></div></div>
+    <div class='grid'><div class='box'><small>Capital Simulado</small><div class='big' id='capital'>$100</div></div><div class='box'><small>Lucro Total</small><div class='big' id='lucro'>$0</div></div><div class='box'><small>Win Rate</small><div class='big' id='wr'>0%</div><div id='wl'>0W - 0L</div></div><div class='box'><small>Fechadas</small><div class='big' id='total'>0</div><div id='taxa'>Taxas: $0</div></div></div>
     <div class='card'><h3>💰 Curva do Capital</h3><canvas id='equity' height='120'></canvas></div>
     <div class='card'><h3>📊 Histórico</h3><table><thead><tr><th>Hora</th><th>Estratégia</th><th>Sinal</th><th>Valor</th><th>Entrada</th><th>Saída Real</th><th>Stop</th><th>Take</th><th>Lucro Real</th><th>Resultado</th></tr></thead><tbody id='hist'></tbody></table></div>
     <script>
@@ -311,16 +401,26 @@ def index():
         area.innerHTML=`<div style='background:#1e2329;border:1px dashed #444;border-radius:12px;padding:14px;text-align:center;opacity:.7'>⚪ Sem posição aberta • Aguardando RSI / MA 9 / MA 21...<br><small>Cada estratégia pode abrir 1 posição ao mesmo tempo, sem esperar a outra.</small></div>`;
         return;
       }
-      area.innerHTML=`<div style='background:#1e2329;border:2px solid #f0b90b;border-radius:12px;padding:12px'><div style='font-weight:800'><span class='live-dot'></span> 🔴 ${posicoes.length} POSIÇÃO(ÕES) ABERTA(S) - AO VIVO</div>` + posicoes.map(pos=>{
+      area.innerHTML=`<div style='background:#1e2329;border:2px solid #f0b90b;border-radius:12px;padding:12px'><div style='font-weight:800'><span class='live-dot'></span> 🔴 ${posicoes.length} POSIÇÃO(ÕES) ABERTA(S) - TESTNET AO VIVO</div>` + posicoes.map(pos=>{
         const cor = pos.pnl_valor>=0 ? '#0ecb81' : '#f6465d';
+        const corBtc = pos.btc_pct_live>=0 ? '#0ecb81' : '#f6465d';
         return `<div class='pos-card' style='border-color:${pos.cor}'>
-          <div style='display:flex;justify-content:space-between'><div><b style='color:${pos.cor}'>${pos.strat}</b> • <b>${pos.sinal}</b> • Valor: <b>$${pos.valor}</b><br><small style='opacity:.7'>${pos.motivo}</small></div><div style='text-align:right'><div style='font-size:22px;font-weight:800;color:${cor}'>${pos.pnl_valor>=0?'+':''}$${pos.pnl_valor.toFixed(2)} (${pos.pnl_pct>=0?'+':''}${pos.pnl_pct}%)</div><div style='font-size:11px'>Há ${pos.tempo_seg}s • Preço: $${pos.preco_atual.toLocaleString()}</div></div></div>
+          <div style='display:flex;justify-content:space-between'><div><b style='color:${pos.cor}'>${pos.strat}</b> • <b>${pos.sinal}</b> • Valor: <b>$${pos.valor}</b> • TESTNET<br><small style='opacity:.7'>${pos.motivo}</small></div><div style='text-align:right'><div style='font-size:22px;font-weight:800;color:${cor}'>${pos.pnl_valor>=0?'+':''}$${pos.pnl_valor.toFixed(2)} (${pos.pnl_pct>=0?'+':''}${pos.pnl_pct}%)</div><div style='font-size:11px'>Há ${pos.tempo_seg}s • Preço: $${pos.preco_atual.toLocaleString()}</div><div style='font-size:14px;font-weight:800;color:${corBtc}'>BTC ao vivo: $${pos.preco_atual.toLocaleString()} • ${pos.btc_pct_live>=0?'▲ +':'▼ '}${pos.btc_pct_live}% desde a entrada</div></div></div>
+          <div class='barra-wrap'>
+            <div class='barra-top'><span style='color:${cor}'>${pos.status_txt}</span><span>BTC: $${pos.preco_atual.toLocaleString()} • ${pos.btc_pct_live>=0?'▲ +':'▼ '}${pos.btc_pct_live}%</span></div>
+            <div class='barra-bg'>
+              <div class='barra-fill' style='width:${pos.pos_barra}%;background:linear-gradient(90deg, #f6465d, #f0b90b 50%, #0ecb81);opacity:.9'></div>
+              <div class='barra-marcador' style='left:calc(${pos.pos_barra}% - 2px)'></div>
+            </div>
+            <div class='barra-labels'><span style='color:#f6465d'>🛑 STOP $${pos.stop.toLocaleString()} • Falta ${pos.dist_stop}%</span><span>Entrada $${pos.entrada.toLocaleString()}</span><span style='color:#0ecb81'>🎯 TAKE $${pos.take.toLocaleString()} • Falta ${pos.dist_take}%</span></div>
+            <div style='text-align:center;font-size:11px;margin-top:6px;opacity:.7'>⬆️ Se a bolinha branca andar pra direita, você tá indo pro TAKE (ganhando). Se andar pra esquerda, tá indo pro STOP (perdendo).</div>
+          </div>
           <div style='display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;font-size:12px;text-align:center;margin-top:8px'>
             <div style='background:#0b0e11;border-radius:8px;padding:8px'>Entrada<br><b>$${pos.entrada.toLocaleString()}</b></div>
             <div style='background:#0b0e11;border-radius:8px;padding:8px;border:1px solid #f6465d'>Stop<br><b style='color:#f6465d'>$${pos.stop.toLocaleString()}</b><br><small>Falta ${pos.dist_stop}%</small></div>
             <div style='background:#0b0e11;border-radius:8px;padding:8px;border:1px solid #0ecb81'>Take<br><b style='color:#0ecb81'>$${pos.take.toLocaleString()}</b><br><small>Falta ${pos.dist_take}%</small></div>
           </div>
-          <button class='btn-fechar' onclick="fecharManual('${pos.strat}')">✋ FECHAR ${pos.strat} AGORA - $${pos.preco_atual.toLocaleString()}</button>
+          <button class='btn-fechar' onclick="fecharManual('${pos.strat}')">✋ FECHAR ${pos.strat} AGORA - $${pos.preco_atual.toLocaleString()} • ${pos.btc_pct_live>=0?'▲ +':'▼ '}${pos.btc_pct_live}%</button>
         </div>`;
       }).join('') + `</div>`;
     }
@@ -341,7 +441,6 @@ def index():
       });
       const coresMA={9:'#2962ff',21:'#ff9800',50:'#e040fb'};
       [9,21,50].forEach(p=>{ if(!masAtivas[p]) return; const maFull=calcMA(klines,p); const ma=maFull.slice(-zoomLevel); ctx.strokeStyle=coresMA[p]; ctx.lineWidth=3; ctx.beginPath(); let started=false; ma.forEach((v,i)=>{ if(v===null) return; const x=i*bw+bw/2; const yy=y(v); if(!started){ctx.moveTo(x,yy); started=true;} else ctx.lineTo(x,yy); }); ctx.stroke(); ctx.lineWidth=1; });
-      // Todas as posições abertas - cada uma com sua cor
       if(posicoes) posicoes.forEach(p=>{
         ctx.setLineDash([10,8]); ctx.lineWidth=2;
         ctx.strokeStyle=p.cor; ctx.beginPath(); ctx.moveTo(0,y(p.entrada)); ctx.lineTo(W,y(p.entrada)); ctx.stroke();
@@ -413,7 +512,22 @@ def index():
         const r=await fetch('/api/dados?intervalo='+intervalo+'&filtro='+filtroAtual); const d=await r.json();
         lastData=d; cfgAtual=d.config; CORES=d.cores||CORES;
         document.getElementById('status').innerText=d.status;
-        document.getElementById('preco').innerText='$'+d.preco.toLocaleString('en-US',{minimumFractionDigits:2});
+        document.getElementById('modo-testnet').innerText=d.modo_testnet;
+        document.getElementById('ultima-ordem').innerText='Última ordem: '+d.ultima_ordem;
+        document.getElementById('saldo-testnet').innerText='Saldo Testnet: USDT $'+d.saldo_testnet.USDT.toFixed(2)+' • BTC '+d.saldo_testnet.BTC.toFixed(6);
+        document.getElementById('badge-testnet').innerText=d.usar_testnet ? 'TESTNET REAL' : 'SIMULAÇÃO';
+        document.getElementById('badge-testnet').style.background=d.usar_testnet ? '#0ecb81' : '#f6465d';
+        // BTC ao vivo + % no topo
+        if(d.posicoes_abertas && d.posicoes_abertas.length > 0){
+          const btcPctTopo = d.posicoes_abertas[0].btc_pct_live;
+          const corTopo = btcPctTopo>=0 ? '#0ecb81' : '#f6465d';
+          const seta = btcPctTopo>=0 ? '▲ +' : '▼ ';
+          document.getElementById('preco').innerHTML='$'+d.preco.toLocaleString('en-US',{minimumFractionDigits:2})+' <span style="font-size:18px;color:'+corTopo+'">'+seta+btcPctTopo+'%</span>';
+          document.getElementById('btc-oscila').innerHTML='BTC ao vivo: <b style="color:'+corTopo+'">'+seta+btcPctTopo+'%</b> desde a entrada de '+d.posicoes_abertas[0].strat+' • Atualiza a cada 2s';
+        } else {
+          document.getElementById('preco').innerText='$'+d.preco.toLocaleString('en-US',{minimumFractionDigits:2});
+          document.getElementById('btc-oscila').innerText='BTC ao vivo oscilando a cada 2s... Sem posição aberta';
+        }
         document.getElementById('rsi-line').innerHTML=`<span style='color:#e040fb'>● RSI:</span> <b>${d.rsi}</b> ${d.sinal_rsi?`<b>• ${d.sinal_rsi}</b>`:'• Aguardando'} | ${d.motivo_rsi}`;
         document.getElementById('ma-line').innerHTML=`<span style='color:#2962ff'>● MA 9:</span> <b>$${d.ma9.toLocaleString()}</b> (${d.dist_ma9}%) | <span style='color:#ff9800'>● MA 21:</span> <b>$${d.ma21.toLocaleString()}</b> (${d.dist_ma21}%)`;
         document.getElementById('status-rsi').innerHTML=d.config.rsi_ativo?`🟢 ATIVA • ${d.motivo_rsi}`:`⚪ DESATIVADA`;
